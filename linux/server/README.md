@@ -34,6 +34,29 @@ The Linux Runtime package contains only the launcher, systemd unit, installer,
 and example configuration. Core artifacts are installed and activated by the
 independent Core manager.
 
+## Ordinary Proxy carrier
+
+Set `[transport].carrier` in the ordinary server configuration when both the
+selected Core and clients support the requested mode. The `listen` address
+defines the port for all enabled listeners.
+
+```toml
+listen = "0.0.0.0:18443"
+
+[transport]
+carrier = "auto"
+```
+
+The default `quic` mode listens on UDP. `tcp` listens on TCP. `auto` opens both
+listeners on the same port, so allow both inbound protocols. The Runtime health
+check requires the listeners selected by this configuration. A Cloud public
+SD-WAN endpoint continues to identify a QUIC/UDP service.
+
+The default `features = ["recommended"]` grants PSK users the permissions
+required for `tcp` and `auto`. Custom per-user feature lists must include
+`proxy_traffic_v1` for TCP carrier access and `stream_udp_fallback` to carry UDP
+traffic on that carrier.
+
 ## Candy Cloud and the public SD-WAN endpoint
 
 A Linux server can run its ordinary Candy service and participate in SD-WAN at

@@ -122,6 +122,14 @@ o.datatype = "ipaddrport"
 o.placeholder = "203.0.113.10:18443"
 o.rmempty = false
 
+o = s:option(ListValue, "carrier", translate("Carrier"))
+o.description = translate("Select the carrier for this node. A compatible Core can use different carriers in the same node group. Applying a TCP or Auto configuration restarts the running proxy after Core validates it.")
+o:value("quic", translate("QUIC over UDP"))
+o:value("tcp", translate("TLS over TCP"))
+o:value("auto", translate("Auto (QUIC preferred)"))
+o.default = "quic"
+o.rmempty = true
+
 o = s:option(Value, "server_name", translate("TLS server name"))
 o.datatype = "hostname"
 o.placeholder = "example.com"

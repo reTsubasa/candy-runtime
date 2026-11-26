@@ -1239,6 +1239,21 @@ msgstr "优先使用命中规则的节点组"
 msgid "Through matched node group"
 msgstr "通过命中规则的节点组"
 
+msgid "Carrier"
+msgstr "线路协议"
+
+msgid "Select the carrier for this node. A compatible Core can use different carriers in the same node group. Applying a TCP or Auto configuration restarts the running proxy after Core validates it."
+msgstr "为此节点选择线路。兼容的 Core 可在同一个节点组中使用不同线路。通过 Core 校验后，应用 TCP 或自动配置会重启正在运行的代理。"
+
+msgid "QUIC over UDP"
+msgstr "QUIC（UDP）"
+
+msgid "TLS over TCP"
+msgstr "TLS（TCP）"
+
+msgid "Auto (QUIC preferred)"
+msgstr "自动（优先 QUIC）"
+
 msgid "Port hopping ports"
 msgstr "端口跳跃端口"
 

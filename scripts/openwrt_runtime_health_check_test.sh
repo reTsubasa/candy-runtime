@@ -27,6 +27,10 @@ done
 case "$expression" in
 	'@.pid') sed -n 's/.*"pid":\([0-9][0-9]*\).*/\1/p' "$path" ;;
 	'@.listeners[0]') sed -n 's/.*"listeners":\["\([^"]*\)".*/\1/p' "$path" ;;
+	'@.listeners[*]') sed -n 's/.*"listeners":\[\([^]]*\)\].*/\1/p' "$path" | tr -d '"' | tr ',' '\n' ;;
+	'@.nodes[*].carrier') sed -n 's/.*"carrier":"\([^"]*\)".*/\1/p' "$path" ;;
+	'@.forwards[*].local') sed -n 's/.*"forwards":\[{"local":"\([^"]*\)".*/\1/p' "$path" ;;
+	'@.transparent_tcp[*].local') sed -n 's/.*"transparent_tcp":\[{"local":"\([^"]*\)".*/\1/p' "$path" ;;
 	'@.updated_unix_ms') sed -n 's/.*"updated_unix_ms":\([0-9][0-9]*\).*/\1/p' "$path" ;;
 	'@.generation') sed -n 's/.*"generation":\([0-9][0-9]*\).*/\1/p' "$path" ;;
 	'@.config_sha256') sed -n 's/.*"config_sha256":"\([0-9a-f]*\)".*/\1/p' "$path" ;;
@@ -97,5 +101,23 @@ printf '{"schema_version":2,"generation":0,"config_sha256":"%s","updated_unix_ms
 expect_failure passive_status_invalid
 printf '%s\n' '{}' > "$passive_status"
 expect_failure passive_status_invalid
+
+rm -f "$passive_status" "$control_socket"
+expect_failure passive_status_missing
+printf '%s\n' '{"nodes":[{"carrier":"tcp"}],"forwards":[{"local":"127.0.0.1:12345"}],"transparent_tcp":[{"local":"0.0.0.0:8780"}]}' > "$runtime_config"
+printf '{"pid":%s,"listeners":["127.0.0.1:12345","0.0.0.0:8780"]}\n' "$$" > "$ready_file"
+run_health || fail "authenticated TCP readiness requires QUIC runtime artifacts"
+sed 's/"carrier":"tcp"/"carrier":"auto"/' "$runtime_config" > "$runtime_config.auto"
+mv "$runtime_config.auto" "$runtime_config"
+run_health || fail "authenticated automatic carrier readiness requires QUIC runtime artifacts"
+printf 'candy-core\000client\000--config\000%s\000--control-socket-path\000%s\000' "$runtime_config" "$control_socket" > "$tmp/proc/$$/cmdline"
+expect_failure carrier_binding_mismatch
+printf 'candy-core\000client\000--config\000%s\000' "$runtime_config.other" > "$tmp/proc/$$/cmdline"
+expect_failure config_binding_mismatch
+printf 'candy-core\000client\000--config\000%s\000' "$runtime_config" > "$tmp/proc/$$/cmdline"
+printf '{"pid":%s,"listeners":["127.0.0.1:12345"]}\n' "$$" > "$ready_file"
+expect_failure listener_binding_mismatch
+printf '%s\n' '{"pid":0,"listeners":["127.0.0.1:12345","0.0.0.0:8780"]}' > "$ready_file"
+expect_failure readiness_pid_invalid
 
 printf '%s\n' "Candy OpenWrt semantic runtime health check passed"

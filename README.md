@@ -44,6 +44,24 @@ APK、`BUILD-INFO`、`SHA256SUMS` 和 `runtime-release-metadata.json`
 draft Release，然后发送 `candy-artifact-ready` 事件。中央发布 Action 负责验证、
 发布 Release 并更新签名稳定版目录；Runtime 源仓库不直接修改目录。
 
+## 普通代理线路
+
+客户端和服务端都需要安装支持所选线路的 Candy Core。现有配置继续默认使用 QUIC。
+
+| 配置值 | 客户端 | Linux 普通代理服务端 |
+| --- | --- | --- |
+| `quic` | 使用 QUIC over UDP | 在配置端口监听 UDP |
+| `tcp` | 使用 TLS over TCP | 在配置端口监听 TCP |
+| `auto` | 优先使用 QUIC，遇到 Core 认定的线路不可用时切换到已独立认证的备用线路 | 在同一端口同时监听 UDP 和 TCP |
+
+`auto` 的切换适用于新建会话。已有会话需要由发起方重新连接。证书或 Candy 身份认证失败会导致连接被拒绝。TCP 线路支持通过可靠流转发 UDP，因此丢包可能影响同一线路上的其他会话。
+
+在 OpenWrt LuCI 的「节点」页面为每个节点选择线路，或在对应的 UCI `config node` 中设置 `option carrier 'quic'`、`option carrier 'tcp'` 或 `option carrier 'auto'`。支持混合线路的 Core 可以在同一节点池使用三种模式，并按现有规则和分组策略为会话选择节点。`auto` 配置在节点上，负责该节点自己的线路切换。
+
+应用时 Runtime 使用已启用的 Core 校验整份配置。Core 版本决定可用的线路、节点数量及功能组合。校验不通过时现有代理继续服务。涉及 `tcp` 或 `auto` 的已通过校验配置会重启普通代理。新进程未通过就绪检查时，Runtime 会尝试启动上一份配置。
+
+Linux 普通客户端在 `[transport]` 中配置 `carrier`。省略 `udp_mode` 时，Core 会为 `quic` 使用数据报，为 `tcp` 和 `auto` 使用流式转发。已有配置若显式指定了 `udp_mode = "datagram"`，切换到 `tcp` 或 `auto` 时删除该项。切换到纯 `tcp` 时也需删除显式的 QUIC 性能参数。Linux 普通服务端同样在 `[transport]` 中配置 `carrier`，由 `listen` 指定服务端口。双线路部署需要允许同一端口的 UDP 和 TCP 入站。部署示例见 [Linux 客户端配置](linux/client/packaging/client.example.toml) 和 [Linux 服务端说明](linux/server/README.md)。
+
 ## 当前迁移状态
 
 - OpenWrt client 已迁入 `openwrt/client`。

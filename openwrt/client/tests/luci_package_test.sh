@@ -483,6 +483,10 @@ assert_not_contains "$config" "option value 'GEOIP,CN,DIRECT,no-resolve'"
 assert_not_contains "$config" "option value 'MATCH,Proxy'"
 assert_contains "$nodes" 'o\.datatype = "ipaddrport"'
 assert_not_contains "$nodes" 'o\.datatype = "hostport"'
+assert_contains "$nodes" 'ListValue, "carrier"'
+assert_contains "$nodes" 'o:value\("quic", translate\("QUIC over UDP"\)\)'
+assert_contains "$nodes" 'o:value\("tcp", translate\("TLS over TCP"\)\)'
+assert_contains "$nodes" 'o:value\("auto", translate\("Auto \(QUIC preferred\)"\)\)'
 assert_contains "$nodes" 'DynamicList, "port_hopping_port"'
 assert_contains "$nodes" 'o\.datatype = "port"'
 assert_contains "$nodes" 'Value, "port_hopping_interval_seconds"'
@@ -1463,8 +1467,8 @@ context.candyCoreRender(data);
 assert.equal(elements["candy-core-installed"].children[0].children[3].children.length, 0, "running current Core must not expose removal");
 NODE
 
-if grep -R "carrier" "$app_dir" >/dev/null 2>&1; then
-	fail "Candy LuCI files must not reference carrier"
+if grep -R -E '/etc/(init\.d|config)/carrier|luci[./]carrier|"carrier", "(client|node|group)"' "$app_dir" >/dev/null 2>&1; then
+	fail "Candy LuCI files must not reference the legacy carrier package"
 fi
 
 printf '%s\n' "OpenWrt Candy LuCI package static test passed"

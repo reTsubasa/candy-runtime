@@ -199,6 +199,22 @@ case "$(uname -s)" in
 	*) die "Candy server installer supports Linux only" ;;
 esac
 
+installer_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+health_check=${CANDY_SERVER_HEALTH_CHECK:-}
+if [ -z "$health_check" ]; then
+	for candidate in \
+		"$installer_dir/../usr/local/libexec/candy-server-health-check" \
+		"$installer_dir/../apps/candy-server/candy-server-health-check" \
+		/usr/local/libexec/candy-server-health-check; do
+		if [ -f "$candidate" ] && [ -x "$candidate" ]; then
+			health_check=$candidate
+			break
+		fi
+	done
+fi
+[ -n "$health_check" ] && [ -f "$health_check" ] && [ -x "$health_check" ] ||
+	die "Candy server health check is unavailable; use the Linux Runtime bundle or set CANDY_SERVER_HEALTH_CHECK"
+
 case "$CORE_BINARY" in
 	/*) ;;
 	*) die "--core-binary must be an absolute path: $CORE_BINARY" ;;
@@ -641,22 +657,6 @@ WantedBy=multi-user.target
 EOF
 }
 
-verify_udp_listener() {
-	port=$(printf '%s' "$effective_listen" | awk -F: '{print $NF}')
-	port_hex=$(printf '%04X' "$port")
-	attempt=0
-	while [ "$attempt" -lt 10 ]; do
-		if command -v ss >/dev/null 2>&1; then
-			ss -lunp | grep -E "[:.]$port([[:space:]]|$)" >/dev/null && return 0
-		elif grep -Eiq "[[:xdigit:]]{8}:${port_hex}[[:space:]]" /proc/net/udp /proc/net/udp6 2>/dev/null; then
-			return 0
-		fi
-		attempt=$((attempt + 1))
-		sleep 1
-	done
-	return 1
-}
-
 legacy_migrate() {
 	if [ -d "$LEGACY_ROOT" ] && [ ! -f "$config_file" ]; then
 		log "Migrating legacy Candy server config from $LEGACY_ROOT"
@@ -781,15 +781,12 @@ if ! run systemctl enable --now "$SERVICE_NAME"; then
 	die "failed to start $SERVICE_NAME"
 fi
 verification_error=
-if ! run systemctl is-active "$SERVICE_NAME" >/dev/null; then
-	verification_error="$SERVICE_NAME is not active after startup"
+if ! CANDY_SERVER_CONFIG="$config_file" CANDY_SERVER_SERVICE="$SERVICE_NAME" "$health_check"; then
+	verification_error="$SERVICE_NAME listener health check failed"
 else
 	restarts=$(systemctl show "$SERVICE_NAME" -p NRestarts --value 2>/dev/null) || verification_error="failed to read $SERVICE_NAME restart count"
 	if [ -z "$verification_error" ] && [ "${restarts:-0}" -ne 0 ]; then
 		verification_error="$SERVICE_NAME restarted during verification: NRestarts=$restarts"
-	fi
-	if [ -z "$verification_error" ] && ! verify_udp_listener; then
-		verification_error="Candy server UDP listen socket not found"
 	fi
 fi
 if [ -n "$verification_error" ]; then

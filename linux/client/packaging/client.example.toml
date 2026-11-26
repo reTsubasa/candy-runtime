@@ -10,7 +10,8 @@ max_connection_age_ms = 86400000
 max_connection_bytes = 1099511627776
 
 [transport]
-profile = "linux"
+# Choose "quic" (default), "tcp", or "auto".
+# carrier = "quic"
 
 [[forwards]]
 network = "tcp"
@@ -21,4 +22,3 @@ target = "127.0.0.1:8080"
 network = "udp"
 local = "127.0.0.1:15353"
 target = "127.0.0.1:53"
-udp_mode = "datagram"

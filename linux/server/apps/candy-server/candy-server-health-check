@@ -27,30 +27,65 @@ port=${listen##*:}
 port=${port%]}
 case "$port" in ''|*[!0-9]*) fail "server listen port is invalid: $listen" ;; esac
 [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || fail "server listen port is out of range: $port"
+port=$(printf '%s\n' "$port" | sed 's/^0*//')
+
+carrier=$(awk '
+	/^[[:space:]]*\[/ {
+		transport = /^[[:space:]]*\[[[:space:]]*(transport|"transport"|\047transport\047)[[:space:]]*\][[:space:]]*(#.*)?$/
+	}
+	transport && /^[[:space:]]*(carrier|"carrier"|\047carrier\047)[[:space:]]*=/ {
+		if (seen++) exit 1
+		value = substr($0, index($0, "=") + 1)
+		sub(/^[[:space:]]*/, "", value)
+		quote = substr(value, 1, 1)
+		if (quote != "\"" && quote != "\047") exit 1
+		value = substr(value, 2)
+		closing = index(value, quote)
+		if (!closing || substr(value, closing + 1) !~ /^[[:space:]]*(#.*)?$/) exit 1
+		carrier = substr(value, 1, closing - 1)
+	}
+	END { print seen ? carrier : "quic" }
+' "$SERVER_CONFIG") || fail "server config has an invalid [transport] carrier"
+
+case "$carrier" in
+	quic) expected_listeners="UDP port $port" ;;
+	tcp) expected_listeners="TCP port $port" ;;
+	auto) expected_listeners="UDP port $port and TCP port $port" ;;
+	*) fail "server config [transport] carrier must be quic, tcp, or auto" ;;
+esac
+port_hex=$(printf '%04X' "$port")
 
 listener_ready() {
-	if command -v ss >/dev/null 2>&1; then
-		ss -H -lun | awk -v port="$port" '
-		{
-			# iproute2 has emitted both 5-column and 6-column layouts.
-			# Match the local endpoint by value, never by a fixed column.
-			for (i = 1; i <= NF; i++) {
-				value=$i
-				gsub(/[\[\]]/, "", value)
-				if (value ~ (":" port "$") || value == port) found=1
-			}
-		}
-		END { exit found ? 0 : 1 }
-		'
-		return
+	protocol=$1
+	ss_options=$2
+	socket_state=$3
+	if command -v ss >/dev/null 2>&1 &&
+		sockets=$(ss -H "$ss_options" "sport = :$port" 2>/dev/null) && [ -n "$sockets" ]; then
+		return 0
 	fi
-	port_hex=$(printf '%04X' "$port")
-	grep -Eiq "[[:xdigit:]]{8}:$port_hex[[:space:]]" /proc/net/udp /proc/net/udp6 2>/dev/null
+	for table in "/proc/net/$protocol" "/proc/net/${protocol}6"; do
+		[ -r "$table" ] || continue
+		if awk -v port="$port_hex" -v state="$socket_state" '
+			$2 ~ (":" port "$") && $4 == state { found=1 }
+			END { exit !found }
+		' "$table"; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+listeners_ready() {
+	case "$carrier" in
+		quic) listener_ready udp -lun 07 ;;
+		tcp) listener_ready tcp -ltn 0A ;;
+		auto) listener_ready udp -lun 07 && listener_ready tcp -ltn 0A ;;
+	esac
 }
 
 attempt=0
 while [ "$attempt" -le "$WAIT_SECONDS" ]; do
-	if "$SYSTEMCTL" is-active --quiet "$SERVICE_NAME" >/dev/null 2>&1 && listener_ready; then
+	if "$SYSTEMCTL" is-active --quiet "$SERVICE_NAME" >/dev/null 2>&1 && listeners_ready; then
 		exit 0
 	fi
 	[ "$attempt" -lt "$WAIT_SECONDS" ] || break
@@ -58,4 +93,4 @@ while [ "$attempt" -le "$WAIT_SECONDS" ]; do
 	sleep 1
 done
 
-fail "$SERVICE_NAME did not become active with UDP port $port listening within ${WAIT_SECONDS}s"
+fail "$SERVICE_NAME did not become active with $expected_listeners listening within ${WAIT_SECONDS}s"

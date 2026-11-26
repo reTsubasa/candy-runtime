@@ -33,11 +33,6 @@ esac
 [ -x "$service_init" ] && "$service_init" running >/dev/null 2>&1 || fail_check service service_not_running
 check_file "$runtime_config" config runtime_config
 check_file "$ready_file" readiness readiness_receipt
-check_file "$passive_status" heartbeat passive_status
-[ ! -L "$control_socket" ] || fail_check control control_socket_symlink_rejected
-[ -e "$control_socket" ] || fail_check control control_socket_missing
-[ -S "$control_socket" ] || fail_check control control_socket_not_socket
-[ "$(wc -c < "$passive_status" | tr -d ' ')" -le 1048576 ] || fail_check heartbeat passive_status_too_large
 command -v jsonfilter >/dev/null 2>&1 || fail_check dependencies jsonfilter_missing
 
 ready_pid=$(jsonfilter -i "$ready_file" -e '@.pid' 2>/dev/null || true)
@@ -54,6 +49,31 @@ case " $cmdline " in *" --config $runtime_config "*) ;; *) fail_check process co
 listener=$(jsonfilter -i "$ready_file" -e '@.listeners[0]' 2>/dev/null || true)
 [ -n "$listener" ] || fail_check readiness listeners_missing
 
+if jsonfilter -i "$runtime_config" -e '@.nodes[*].carrier' 2>/dev/null | grep -Eq '^(tcp|auto)$'; then
+	case " $cmdline " in
+		*" --control-socket-path "*|*" --passive-status-path "*) fail_check process carrier_binding_mismatch ;;
+	esac
+	listeners=$(jsonfilter -i "$ready_file" -e '@.listeners[*]' 2>/dev/null || true)
+	for expression in '@.forwards[*].local' '@.transparent_tcp[*].local' '@.transparent_udp[*].local'; do
+		expected=$(jsonfilter -i "$runtime_config" -e "$expression" 2>/dev/null || true)
+		[ -n "$expected" ] || continue
+		while IFS= read -r address; do
+			case "$address" in
+				*:0|\[*\]:*) ;;
+				*) printf '%s\n' "$listeners" | grep -Fxq -- "$address" || fail_check readiness listener_binding_mismatch ;;
+			esac
+		done <<EOF
+$expected
+EOF
+	done
+	exit 0
+fi
+
+check_file "$passive_status" heartbeat passive_status
+[ ! -L "$control_socket" ] || fail_check control control_socket_symlink_rejected
+[ -e "$control_socket" ] || fail_check control control_socket_missing
+[ -S "$control_socket" ] || fail_check control control_socket_not_socket
+[ "$(wc -c < "$passive_status" | tr -d ' ')" -le 1048576 ] || fail_check heartbeat passive_status_too_large
 updated_unix_ms=$(jsonfilter -i "$passive_status" -e '@.updated_unix_ms' 2>/dev/null || true)
 generation=$(jsonfilter -i "$passive_status" -e '@.generation' 2>/dev/null || true)
 active_sha256=$(jsonfilter -i "$passive_status" -e '@.config_sha256' 2>/dev/null || true)

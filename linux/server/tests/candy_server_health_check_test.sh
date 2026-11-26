@@ -16,34 +16,73 @@ cat > "$bin/systemctl" <<'EOF'
 EOF
 cat > "$bin/ss" <<'EOF'
 #!/bin/sh
-printf '%s\n' 'Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port'
-[ "${FAKE_LISTENER_READY:-0}" = 1 ] && printf '%s\n' 'udp UNCONN 0 0 0.0.0.0:8443 0.0.0.0:*'
+[ "$1" = -H ] && [ "$3" = 'sport = :8443' ] || exit 2
+printf '%s\n' "$2" >> "$FAKE_SS_CALLS"
+case "$2" in
+	-lun) [ "${FAKE_UDP_LISTENER:-0}" = 1 ] && printf '%s\n' 'UNCONN 0 0 0.0.0.0:8443 0.0.0.0:*' ;;
+	-ltn) [ "${FAKE_TCP_LISTENER:-0}" = 1 ] && printf '%s\n' 'LISTEN 0 128 [::]:8443 [::]:*' ;;
+	*) exit 2 ;;
+esac
+exit 0
 EOF
 chmod 0755 "$bin/systemctl" "$bin/ss"
 
-PATH="$bin:$PATH" CANDY_SYSTEMCTL="$bin/systemctl" CANDY_SERVER_CONFIG="$config" \
-	CANDY_SERVER_HEALTH_WAIT_SECONDS=0 FAKE_SERVICE_ACTIVE=1 FAKE_LISTENER_READY=1 "$health"
+export PATH="$bin:$PATH"
+export CANDY_SYSTEMCTL="$bin/systemctl"
+export CANDY_SERVER_CONFIG="$config"
+export CANDY_SERVER_HEALTH_WAIT_SECONDS=0
+export FAKE_SERVICE_ACTIVE=1
+export FAKE_SS_CALLS="$tmp/ss.calls"
 
-if PATH="$bin:$PATH" CANDY_SYSTEMCTL="$bin/systemctl" CANDY_SERVER_CONFIG="$config" \
-	CANDY_SERVER_HEALTH_WAIT_SECONDS=0 FAKE_SERVICE_ACTIVE=1 FAKE_LISTENER_READY=0 \
-	"$health" > "$tmp/no-listener.out" 2>&1; then
-	printf '%s\n' "health check accepted a server without a UDP listener" >&2
-	exit 1
-fi
-grep -F 'UDP port 8443' "$tmp/no-listener.out" >/dev/null
+expect_failure() {
+	expected=$1
+	shift
+	if env "$@" "$health" > "$tmp/health.out" 2>&1; then
+		printf '%s\n' "health check incorrectly passed (expected: $expected)" >&2
+		exit 1
+	fi
+	grep -F "$expected" "$tmp/health.out" >/dev/null || {
+		cat "$tmp/health.out" >&2
+		exit 1
+	}
+}
 
-if PATH="$bin:$PATH" CANDY_SYSTEMCTL="$bin/systemctl" CANDY_SERVER_CONFIG="$config" \
-	CANDY_SERVER_HEALTH_WAIT_SECONDS=0 FAKE_SERVICE_ACTIVE=0 FAKE_LISTENER_READY=1 \
-	"$health" >/dev/null 2>&1; then
-	printf '%s\n' "health check accepted an inactive service" >&2
-	exit 1
-fi
+FAKE_UDP_LISTENER=1 "$health"
+expect_failure 'UDP port 8443' FAKE_TCP_LISTENER=1
+expect_failure 'did not become active' FAKE_SERVICE_ACTIVE=0 FAKE_UDP_LISTENER=1
+
+printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = "quic"' > "$config"
+FAKE_UDP_LISTENER=1 "$health"
+expect_failure 'UDP port 8443' FAKE_TCP_LISTENER=1
+
+cat > "$config" <<'EOF'
+listen = "[::]:8443"
+[transport] # Carrier for the public listener
+carrier = 'tcp' # A literal TOML string
+[qos]
+server_udp_multiplier = 1
+EOF
+: > "$FAKE_SS_CALLS"
+FAKE_TCP_LISTENER=1 "$health"
+[ "$(cat "$FAKE_SS_CALLS")" = '-ltn' ]
+expect_failure 'TCP port 8443' FAKE_UDP_LISTENER=1
+
+printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = "auto"' > "$config"
+FAKE_TCP_LISTENER=1 FAKE_UDP_LISTENER=1 "$health"
+expect_failure 'UDP port 8443 and TCP port 8443' FAKE_UDP_LISTENER=1
+expect_failure 'UDP port 8443 and TCP port 8443' FAKE_TCP_LISTENER=1
+
+printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = "unknown"' > "$config"
+expect_failure 'carrier must be quic, tcp, or auto' FAKE_TCP_LISTENER=1 FAKE_UDP_LISTENER=1
+
+printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = tcp' > "$config"
+expect_failure 'invalid [transport] carrier' FAKE_TCP_LISTENER=1 FAKE_UDP_LISTENER=1
+
+printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' '# carrier = "tcp"' '[unrelated]' 'carrier = "tcp"' > "$config"
+FAKE_UDP_LISTENER=1 "$health"
+expect_failure 'UDP port 8443' FAKE_TCP_LISTENER=1
 
 printf '%s\n' 'listen = "0.0.0.0:not-a-port"' > "$config"
-if PATH="$bin:$PATH" CANDY_SYSTEMCTL="$bin/systemctl" CANDY_SERVER_CONFIG="$config" \
-	CANDY_SERVER_HEALTH_WAIT_SECONDS=0 "$health" >/dev/null 2>&1; then
-	printf '%s\n' "health check accepted an invalid listen address" >&2
-	exit 1
-fi
+expect_failure 'server listen port is invalid'
 
 printf '%s\n' "Candy Linux server listener health check test passed"

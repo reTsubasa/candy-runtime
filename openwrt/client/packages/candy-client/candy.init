@@ -50,6 +50,7 @@ STATUS_PROBE_LOCK_DIR=${STATUS_PROBE_LOCK_DIR:-/tmp/candy-status-probe.lock}
 CANDY_LIFECYCLE_FILE=${CANDY_LIFECYCLE_FILE:-/tmp/candy.lifecycle}
 CANDY_FAULT_STATE_FILE=${CANDY_FAULT_STATE_FILE:-/etc/candy/runtime-fault.json}
 CANDY_DNS_LISTEN=${CANDY_DNS_LISTEN:-127.0.0.1:15353}
+CANDY_STREAM_LISTENER_WAIT_SECONDS=${CANDY_STREAM_LISTENER_WAIT_SECONDS:-${CANDY_LISTENER_WAIT_SECONDS:-30}}
 CANDY_LISTENER_WAIT_SECONDS=${CANDY_LISTENER_WAIT_SECONDS:-8}
 CANDY_SERVICE_LOCK_WAIT_SECONDS=${CANDY_SERVICE_LOCK_WAIT_SECONDS:-30}
 CANDY_PROVIDER_RELOAD_WAIT_SECONDS=${CANDY_PROVIDER_RELOAD_WAIT_SECONDS:-90}
@@ -716,32 +717,44 @@ stop_supervised_child() {
 	wait "$pid" 2>/dev/null || true
 }
 
+runtime_uses_stream_carrier() {
+	jsonfilter -i "$1" -e '@.nodes[*].carrier' 2>/dev/null | grep -Eq '^(tcp|auto)$'
+}
+
 run_client() {
-	local congestion candy_bbr_preset child rc stopping=0
+	local congestion candy_bbr_preset child rc stream_carrier=0 stopping=0
 	if ! ensure_no_existing_candy_client_before_start; then
 		log_msg "run_client skipped; listeners still owned by stale candy-client"
 		exit 1
 	fi
 	clear_passive_status
 	rm -f "$CANDY_GENERATION_FILE"
-	config_load candy
-	config_get congestion client congestion candy-bbr
-	case "$congestion" in
-		candy-bbr) ;;
-		cubic) log_error "CUBIC is diagnostic-only; Candy runtime is fixed to candy-bbr"; exit 1 ;;
-		*) log_error "rejected unknown congestion controller: $congestion"; exit 1 ;;
-	esac
-	config_get candy_bbr_preset client candy_bbr_preset current
-	case "$candy_bbr_preset" in current|bbr-v1|aggressive) ;; *) log_error "rejected unknown Candy BBR preset: $candy_bbr_preset"; exit 1 ;; esac
-	set -- "$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json --platform openwrt \
-		--congestion "$congestion" --candy-bbr-preset "$candy_bbr_preset" \
-		--passive-status-path "$CANDY_PASSIVE_STATUS_FILE" --control-socket-path "$CANDY_CONTROL_SOCKET"
+	set -- "$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json
+	if runtime_uses_stream_carrier "$RUNTIME_CONFIG"; then
+		stream_carrier=1
+	else
+		config_load candy
+		config_get congestion client congestion candy-bbr
+		case "$congestion" in
+			candy-bbr) ;;
+			cubic) log_error "CUBIC is diagnostic-only; Candy runtime is fixed to candy-bbr"; exit 1 ;;
+			*) log_error "rejected unknown congestion controller: $congestion"; exit 1 ;;
+		esac
+		config_get candy_bbr_preset client candy_bbr_preset current
+		case "$candy_bbr_preset" in current|bbr-v1|aggressive) ;; *) log_error "rejected unknown Candy BBR preset: $candy_bbr_preset"; exit 1 ;; esac
+		set -- "$@" --platform openwrt --congestion "$congestion" --candy-bbr-preset "$candy_bbr_preset" \
+			--passive-status-path "$CANDY_PASSIVE_STATUS_FILE" --control-socket-path "$CANDY_CONTROL_SOCKET"
+	fi
 	# Keep a supervisor around the Core process.  Any unexpected exit, including
 	# an erroneous zero exit, is terminal and must remove steering before procd
 	# can leave the device in a half-running state. TERM/INT are normal stop
 	# paths and must not trigger fail-open a second time.
 	trap 'stopping=1; [ -z "${child:-}" ] || stop_supervised_child "$child" "$CANDY_SERVICE_WAIT_SECONDS"' TERM INT
-	"$@" &
+	if [ "$stream_carrier" -eq 1 ]; then
+		(unset CANDY_PASSIVE_STATUS_FILE; exec "$@") &
+	else
+		"$@" &
+	fi
 	child=$!
 	wait "$child"
 	rc=$?
@@ -828,10 +841,20 @@ cleanup_stale_sdwan_core_statuses() {
 }
 
 health_watchdog() {
-	local failures=0 failed_prefixes previous_failed_prefixes=
+	local failures=0 failed_prefixes previous_failed_prefixes= carrier_lock_pid startup_grace="$CANDY_HEALTH_CHECK_START_GRACE_SECONDS"
 	trap 'exit 0' TERM INT
-	sleep "$CANDY_HEALTH_CHECK_START_GRACE_SECONDS"
+	if runtime_uses_stream_carrier "$RUNTIME_CONFIG" && [ "$startup_grace" -lt "$CANDY_STREAM_LISTENER_WAIT_SECONDS" ]; then
+		startup_grace=$CANDY_STREAM_LISTENER_WAIT_SECONDS
+	fi
+	sleep "$startup_grace"
 	while :; do
+		if [ -f "$CANDY_SERVICE_LOCK_DIR/carrier.previous" ]; then
+			carrier_lock_pid=$(cat "$CANDY_SERVICE_LOCK_DIR/pid" 2>/dev/null || true)
+			if [ -n "$carrier_lock_pid" ] && lock_process_identity_matches "$CANDY_SERVICE_LOCK_DIR" "$carrier_lock_pid"; then
+				sleep "$CANDY_HEALTH_CHECK_INTERVAL_SECONDS"
+				continue
+			fi
+		fi
 		# Core status carries an authenticated, declaration-scoped failed prefix
 		# set. Refresh only the matching Proxy interception rules; healthy
 		# SD-WAN prefixes and unrelated tenants remain untouched.
@@ -1348,7 +1371,8 @@ wait_for_sdwan_netd() {
 }
 
 cleanup_service_lifecycle_lock() {
-	rm -f "$CANDY_SERVICE_LOCK_DIR/pid" "$CANDY_SERVICE_LOCK_DIR/starttime" "$CANDY_SERVICE_LOCK_DIR/boot_id" 2>/dev/null || true
+	rm -f "$CANDY_SERVICE_LOCK_DIR/pid" "$CANDY_SERVICE_LOCK_DIR/starttime" "$CANDY_SERVICE_LOCK_DIR/boot_id" \
+		"$CANDY_SERVICE_LOCK_DIR/carrier.candidate" "$CANDY_SERVICE_LOCK_DIR/carrier.previous" "$CANDY_SERVICE_LOCK_DIR/carrier.policy" 2>/dev/null || true
 	rmdir "$CANDY_SERVICE_LOCK_DIR" 2>/dev/null || true
 }
 
@@ -1451,6 +1475,9 @@ write_node_status() {
 	groups=$(node_group_names "$node_id")
 	if [ "$enabled" -eq 1 ] && [ -n "$groups" ]; then
 		state="down"
+		if [ "$name" = "${ready_stream_node:-}" ]; then
+			state="ready"
+		fi
 	fi
 	# The static configuration only tells us that a node is enabled.  When the
 	# Core passive snapshot is available, use its fresh per-node evidence for
@@ -2348,7 +2375,11 @@ write_diagnostics_status() {
 }
 
 refresh_node_status() {
-	local temporary
+	local temporary ready_stream_node=
+	if [ "$1" = running ] && runtime_uses_stream_carrier "$RUNTIME_CONFIG" &&
+		! jsonfilter -i "$RUNTIME_CONFIG" -e '@.nodes[1].name' 2>/dev/null | grep -q . && current_readiness; then
+		ready_stream_node=$(jsonfilter -i "$RUNTIME_CONFIG" -e '@.nodes[0].name' 2>/dev/null || true)
+	fi
 	mkdir -p "$(dirname "$NODE_STATUS_FILE")"
 	temporary=$(atomic_temp_path "$NODE_STATUS_FILE") || return 1
 	{
@@ -2525,7 +2556,7 @@ write_group() {
 
 write_node_profile() {
 	local section="$1"
-	local enabled node_name key_id server server_name server_pin auth port_hopping_interval
+	local enabled node_name key_id server server_name server_pin auth carrier port_hopping_interval
 	config_get_bool enabled "$section" enabled 1
 	config_get server "$section" server
 	[ "$enabled" -eq 1 ] || return 0
@@ -2535,6 +2566,11 @@ write_node_profile() {
 	config_get server_name "$section" server_name "$node_name"
 	config_get server_pin "$section" server_pin
 	config_get auth "$section" auth
+	config_get carrier "$section" carrier
+	case "$carrier" in
+		''|quic|tcp|auto) ;;
+		*) log_error "node=$node_name rejected carrier; expected quic, tcp, or auto"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;;
+	esac
 	NODE_SECTION=$section
 	if ! validate_node_profile_placeholders "$node_name" "$server" "$server_name" "$key_id" "$server_pin" "$auth"; then
 		CANDY_CONFIG_PLACEHOLDER_ERROR=1
@@ -2555,6 +2591,12 @@ write_node_profile() {
 	json_string "$auth"
 	printf ',"pin":'
 	json_string "$server_pin"
+	case "$carrier" in
+		tcp|auto)
+			printf ',"carrier":'
+			json_string "$carrier"
+			;;
+	esac
 	config_get port_hopping_interval "$section" port_hopping_interval_seconds 300
 	case "$port_hopping_interval" in ''|*[!0-9]*) log_error "node=$node_name rejected invalid port hopping interval: $port_hopping_interval"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;; esac
 	[ "$port_hopping_interval" -ge 30 ] && [ "$port_hopping_interval" -le 86400 ] || { log_error "node=$node_name rejected port hopping interval outside 30..86400: $port_hopping_interval"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
@@ -2934,6 +2976,23 @@ persist_applied_firewall_state() {
 	atomic_commit_file "$temporary" "$CANDY_FIREWALL_STATE_FILE" 0600
 }
 
+read_tproxy_route_table() {
+	local route_output
+	if route_output=$(LC_ALL=C ip route show table "$1" 2>&1); then
+		printf '%s\n' "$route_output"
+		return 0
+	fi
+	case "$route_output" in
+		'Error: ipv4: FIB table does not exist.'|'Error: ipv4: FIB table does not exist.
+Dump terminated') return 0 ;;
+	esac
+	return 1
+}
+
+has_tproxy_local_route() {
+	printf '%s\n' "$1" | grep -Eq '^local[[:space:]]+(default|0\.0\.0\.0/0)[[:space:]]+dev[[:space:]]+lo([[:space:]]|$)'
+}
+
 cleanup_tproxy_policy() {
 	local tproxy_mark="$1" deleted_rules=0 rule_output route_output mark_hex rule_pattern
 	command -v ip >/dev/null 2>&1 || return 1
@@ -2963,20 +3022,20 @@ cleanup_tproxy_policy() {
 		log_error "TPROXY policy rule remains after cleanup mark=$tproxy_mark"
 		return 1
 	fi
-	if ! route_output=$(ip route show table "$tproxy_mark" 2>/dev/null); then
+	if ! route_output=$(read_tproxy_route_table "$tproxy_mark"); then
 		log_error "failed to inspect TPROXY local route table=$tproxy_mark"
 		return 1
 	fi
-	if printf '%s\n' "$route_output" | grep -Fq 'local 0.0.0.0/0 dev lo'; then
+	if has_tproxy_local_route "$route_output"; then
 		if ! ip route del local 0.0.0.0/0 dev lo table "$tproxy_mark" 2>/dev/null; then
 			log_error "failed to delete TPROXY local route table=$tproxy_mark"
 			return 1
 		fi
-		if ! route_output=$(ip route show table "$tproxy_mark" 2>/dev/null); then
+		if ! route_output=$(read_tproxy_route_table "$tproxy_mark"); then
 			log_error "failed to verify TPROXY local route table=$tproxy_mark"
 			return 1
 		fi
-		if printf '%s\n' "$route_output" | grep -Fq 'local 0.0.0.0/0 dev lo'; then
+		if has_tproxy_local_route "$route_output"; then
 			log_error "TPROXY local route remains after cleanup table=$tproxy_mark"
 			return 1
 		fi
@@ -3694,7 +3753,12 @@ validate_runtime_config() {
 		log_error "Candy Core is not installed or the active Core link is invalid"
 		return 1
 	fi
-	output=$("$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json --check-config 2>&1)
+	output=$(
+		if runtime_uses_stream_carrier "$RUNTIME_CONFIG"; then
+			unset CANDY_PASSIVE_STATUS_FILE
+		fi
+		"$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json --check-config 2>&1
+	)
 	rc=$?
 	printf '%s\n' "$output" | log_command_output
 	return "$rc"
@@ -4028,11 +4092,20 @@ cleanup_failed_start() {
 
 start_service() {
 	local start_scope="${1:-all}"
+	CANDY_START_PHASE=failed
+	CANDY_PREPARED_CARRIER_CONFIG=
+	if [ "$start_scope" = ordinary-only ]; then
+		case "${2:-}" in
+			carrier-candidate|carrier-restore)
+				[ -f "$CANDY_SERVICE_LOCK_DIR/carrier.previous" ] || return 1
+				CANDY_PREPARED_CARRIER_CONFIG="$2"
+				;;
+		esac
+	fi
 	case "$start_scope" in
 		all|ordinary-only|sdwan-only) ;;
 		*) start_scope=all ;;
 	esac
-	CANDY_START_PHASE=failed
 	CANDY_SDWAN_START_READY=0
 	if [ "$start_scope" = sdwan-only ]; then
 		sdwan_runtime_state publish || true
@@ -4056,13 +4129,15 @@ start_service() {
 	touch "$LOG_FILE" 2>/dev/null || true
 	chmod 0660 "$LOG_FILE" 2>/dev/null || true
 	chown root:candy-sdwan "$LOG_FILE" 2>/dev/null || true
-	sdwan_runtime_state publish || true
-	migrate_legacy_config
-	migrate_candy_node_rule_targets
-	migrate_reserved_dns_forward
-	config_load candy
-	if ! sdwan_candidate_ready; then
-		sdwan_runtime_state stopped || true
+	if [ -z "$CANDY_PREPARED_CARRIER_CONFIG" ]; then
+		sdwan_runtime_state publish || true
+		migrate_legacy_config
+		migrate_candy_node_rule_targets
+		migrate_reserved_dns_forward
+		config_load candy
+		if ! sdwan_candidate_ready; then
+			sdwan_runtime_state stopped || true
+		fi
 	fi
 	if [ "$start_scope" != ordinary-only ]; then
 		if start_sdwan_supervision; then
@@ -4072,41 +4147,45 @@ start_service() {
 			sdwan_runtime_state fail-open "sdwan supervision start failed" || true
 		fi
 	fi
-	local enabled
-	config_get_bool enabled client enabled 0
-	if [ "$enabled" -ne 1 ]; then
-		log_msg "start skipped: service disabled"
-		if cleanup_failed_start standby; then
-			CANDY_START_PHASE=disabled
-			return 0
+	if [ -z "$CANDY_PREPARED_CARRIER_CONFIG" ]; then
+		local enabled
+		config_get_bool enabled client enabled 0
+		if [ "$enabled" -ne 1 ]; then
+			log_msg "start skipped: service disabled"
+			if cleanup_failed_start standby; then
+				CANDY_START_PHASE=disabled
+				return 0
+			fi
+			return 1
 		fi
-		return 1
-	fi
-	log_msg "starting candy service"
-	CANDY_CONFIG_ENABLED_NODE_COUNT=0
-	config_foreach count_enabled_node node
-	if [ "$CANDY_CONFIG_ENABLED_NODE_COUNT" -eq 0 ]; then
-		log_msg "start skipped: no configured nodes; service remains ready for setup"
-		if cleanup_failed_start setup_required; then
-			CANDY_START_PHASE=setup_required
-			return 0
+		log_msg "starting candy service"
+		CANDY_CONFIG_ENABLED_NODE_COUNT=0
+		config_foreach count_enabled_node node
+		if [ "$CANDY_CONFIG_ENABLED_NODE_COUNT" -eq 0 ]; then
+			log_msg "start skipped: no configured nodes; service remains ready for setup"
+			if cleanup_failed_start setup_required; then
+				CANDY_START_PHASE=setup_required
+				return 0
+			fi
+			return 1
 		fi
-		return 1
-	fi
-	if ! generate_config; then
-		log_error "runtime config generation failed"
-		rm -f "$RUNTIME_CONFIG" || log_msg "failed to remove stale runtime config"
-		cleanup_failed_start down || true
-		return 1
+		if ! generate_config; then
+			log_error "runtime config generation failed"
+			rm -f "$RUNTIME_CONFIG" || log_msg "failed to remove stale runtime config"
+			cleanup_failed_start down || true
+			return 1
+		fi
+	else
+		config_load candy || return 1
 	fi
 	if ! validate_runtime_config; then
 		log_error "runtime config preflight failed"
-		cleanup_failed_start down || true
+		[ -n "$CANDY_PREPARED_CARRIER_CONFIG" ] || cleanup_failed_start down || true
 		return 1
 	fi
 	if ! ensure_no_existing_candy_client_before_start 1; then
 		log_error "stale Candy process could not be cleared"
-		cleanup_failed_start down || true
+		[ -n "$CANDY_PREPARED_CARRIER_CONFIG" ] || cleanup_failed_start down || true
 		return 1
 	fi
 	procd_open_instance ordinary
@@ -4131,6 +4210,7 @@ start_service() {
 }
 
 service_started() {
+	local wait_seconds="$CANDY_LISTENER_WAIT_SECONDS"
 	case "${CANDY_START_PHASE:-failed}" in
 		sdwan-submitted)
 			return 0
@@ -4146,15 +4226,27 @@ service_started() {
 			return 1
 			;;
 	esac
-	if ! wait_for_current_readiness "$CANDY_LISTENER_WAIT_SECONDS"; then
-		log_event error readiness_timeout "stage=startup_health error_code=startup_health_timeout wait_seconds=$CANDY_LISTENER_WAIT_SECONDS receipt=$CANDY_READY_FILE cause=${CANDY_READINESS_FAILURE:-health_check_failed_without_diagnostic}"
-		cleanup_failed_start down 1 || true
+	if runtime_uses_stream_carrier "$RUNTIME_CONFIG"; then
+		wait_seconds=$CANDY_STREAM_LISTENER_WAIT_SECONDS
+	fi
+	if ! wait_for_current_readiness "$wait_seconds"; then
+		log_event error readiness_timeout "stage=startup_health error_code=startup_health_timeout wait_seconds=$wait_seconds receipt=$CANDY_READY_FILE cause=${CANDY_READINESS_FAILURE:-health_check_failed_without_diagnostic}"
+		if [ -n "${CANDY_PREPARED_CARRIER_CONFIG:-}" ]; then
+			abort_failed_start || true
+		else
+			cleanup_failed_start down 1 || true
+		fi
 		return 1
 	fi
-	if ! network_apply; then
-		log_error "network policy apply failed after readiness"
-		cleanup_failed_start down 1 || true
-		return 1
+	if [ "${CANDY_PREPARED_CARRIER_CONFIG:-}" != carrier-restore ]; then
+		if [ "${CANDY_PREPARED_CARRIER_CONFIG:-}" = carrier-candidate ]; then
+			: > "$CANDY_SERVICE_LOCK_DIR/carrier.policy" || return 1
+		fi
+		if ! network_apply; then
+			log_error "network policy apply failed after readiness"
+			cleanup_failed_start down 1 || true
+			return 1
+		fi
 	fi
 	refresh_node_status_fast "running"
 	log_msg "candy service submitted to procd"
@@ -4256,6 +4348,14 @@ service_failed() {
 
 fail_open_locked() {
 	local reason="${1:-runtime_failure}" instance="${2:-unknown}" cleanup=completed rc=0
+	case "$reason:$instance" in
+		core_exit:*|health_check_threshold:ordinary|procd_service_failed:ordinary)
+			if candy_process_running && current_readiness; then
+				log_msg "ignored stale ordinary failure after Core recovered"
+				return 0
+			fi
+			;;
+	esac
 	log_event warn fail_open "reason=$reason instance=$instance scope=ordinary sdwan=preserved removing ordinary steering"
 	write_lifecycle_state fail_open stopping || rc=1
 	stop_ordinary_supervision || rc=1
@@ -4583,6 +4683,40 @@ restart_queued() {
 	with_service_lifecycle_lock restart_queued_locked
 }
 
+restart_stream_carrier_locked() {
+	local previous="$CANDY_SERVICE_LOCK_DIR/carrier.previous"
+	local candidate="$CANDY_SERVICE_LOCK_DIR/carrier.candidate"
+	[ -f "$RUNTIME_CONFIG" ] && [ ! -L "$RUNTIME_CONFIG" ] || return 1
+	(umask 077; cp "$RUNTIME_CONFIG" "$previous") || return 1
+	write_lifecycle_state restart starting || return 1
+	stop_ordinary_supervision || true
+	stop_candy_clients_for_fail_open || return 1
+	if (umask 077; atomic_copy_file "$candidate" "$RUNTIME_CONFIG") &&
+		"$CANDY_INIT_SELF" start ordinary-only carrier-candidate; then
+		log_msg "carrier configuration applied"
+		return 0
+	fi
+	log_error "carrier activation failed; restoring previous ordinary configuration"
+	stop_ordinary_supervision || true
+	if ! stop_candy_clients_for_fail_open; then
+		fail_open_locked carrier_recovery_stop_failed ordinary || true
+		return 1
+	fi
+	if ! (umask 077; atomic_copy_file "$previous" "$RUNTIME_CONFIG"); then
+		log_error "previous ordinary configuration could not be restored"
+		fail_open_locked carrier_recovery_failed ordinary || true
+	elif [ -f "$CANDY_SERVICE_LOCK_DIR/carrier.policy" ]; then
+		log_error "previous ordinary configuration restored after network policy failure; entering fail-open"
+		fail_open_locked carrier_policy_recovery_failed ordinary || true
+	elif "$CANDY_INIT_SELF" start ordinary-only carrier-restore; then
+		log_msg "previous ordinary configuration restored"
+	else
+		log_error "previous ordinary configuration could not be restarted"
+		fail_open_locked carrier_recovery_failed ordinary || true
+	fi
+	return 1
+}
+
 generate_runtime_candidate() {
 	local active_runtime="$RUNTIME_CONFIG" rc
 	RUNTIME_CONFIG="$RUNTIME_NEXT_CONFIG"
@@ -4594,7 +4728,7 @@ generate_runtime_candidate() {
 
 validate_runtime_candidate() {
 	local active_runtime="$RUNTIME_CONFIG" rc
-	RUNTIME_CONFIG="$RUNTIME_NEXT_CONFIG"
+	RUNTIME_CONFIG="${1:-$RUNTIME_NEXT_CONFIG}"
 	validate_runtime_config
 	rc=$?
 	RUNTIME_CONFIG="$active_runtime"
@@ -4637,9 +4771,9 @@ extract_runtime_reload_ack() {
 }
 
 reload_runtime_locked() {
-	local candidate_sha expected_generation applied_generation output ack_json rc ok mode error_code
-	if ! candy_process_running || [ ! -S "$CANDY_CONTROL_SOCKET" ]; then
-		log_msg "runtime reload unavailable: Candy control socket is not active"
+	local candidate_sha expected_generation applied_generation output ack_json rc ok mode error_code carrier_candidate carrier_status=0
+	if ! candy_process_running; then
+		log_msg "runtime reload unavailable: Candy is not running"
 		return 1
 	fi
 	migrate_legacy_config
@@ -4653,8 +4787,25 @@ reload_runtime_locked() {
 		rm -f "$RUNTIME_NEXT_CONFIG"
 		return 1
 	fi
+	if runtime_uses_stream_carrier "$RUNTIME_CONFIG" || runtime_uses_stream_carrier "$RUNTIME_NEXT_CONFIG"; then
+		carrier_candidate="$CANDY_SERVICE_LOCK_DIR/carrier.candidate"
+		if ! (umask 077; cp "$RUNTIME_NEXT_CONFIG" "$carrier_candidate") || ! validate_runtime_candidate "$carrier_candidate"; then
+			log_msg "runtime reload candidate validation failed"
+			rm -f "$RUNTIME_NEXT_CONFIG" "$carrier_candidate"
+			return 1
+		fi
+		log_msg "TCP carrier configuration validated; scheduling controlled Candy restart"
+		restart_stream_carrier_locked || carrier_status=$?
+		rm -f "$RUNTIME_NEXT_CONFIG" "$carrier_candidate" "$CANDY_SERVICE_LOCK_DIR/carrier.previous" "$CANDY_SERVICE_LOCK_DIR/carrier.policy"
+		return "$carrier_status"
+	fi
 	if ! validate_runtime_candidate; then
 		log_msg "runtime reload candidate validation failed"
+		rm -f "$RUNTIME_NEXT_CONFIG"
+		return 1
+	fi
+	if [ ! -S "$CANDY_CONTROL_SOCKET" ]; then
+		log_msg "runtime reload unavailable: Candy control socket is not active"
 		rm -f "$RUNTIME_NEXT_CONFIG"
 		return 1
 	fi

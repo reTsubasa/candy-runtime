@@ -51,8 +51,8 @@ config_get() {
     client:dns_negative_ttl_seconds) value='30' ;;
     client:performance_mode) value='auto' ;;
     client:lanes) value='auto' ;;
-    client:udp_client_multiplier) value='2' ;;
-    client:udp_server_multiplier) value='3' ;;
+    client:udp_client_multiplier) value="${TEST_UDP_CLIENT_MULTIPLIER:-2}" ;;
+    client:udp_server_multiplier) value="${TEST_UDP_SERVER_MULTIPLIER:-3}" ;;
     client:dns_capture_lan) value='1' ;;
     client:filter_aaaa) value='1' ;;
     client:bypass_china_ip) value='1' ;;
@@ -70,12 +70,13 @@ config_get() {
     client:transparent_udp_port) value='12346' ;;
     client:tproxy_mark) value='100' ;;
 		sdwan:enabled) value="${TEST_SDWAN_ENABLED:-0}" ;;
-    hk-1:enabled) value='1' ;;
+    hk-1:enabled) value="${TEST_PRIMARY_ENABLED:-1}" ;;
     hk-1:name) value='Hong Kong 1' ;;
     hk-1:server) value='104.243.28.153:18443' ;;
     hk-1:server_name) value='node.example.test' ;;
     hk-1:server_pin) value='sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' ;;
     hk-1:auth) value='node-secret-with-"quote"-and-\slash' ;;
+    hk-1:carrier) value="${TEST_PRIMARY_CARRIER:-}" ;;
     hk-1:port_hopping_interval_seconds) value='120' ;;
     backup:enabled) value='1' ;;
     backup:name) value='Backup' ;;
@@ -83,8 +84,15 @@ config_get() {
     backup:server_name) value='backup.example.test' ;;
     backup:server_pin) value='sha256:1111111111111111111111111111111111111111111111111111111111111111' ;;
     backup:auth) value='backup-secret-long' ;;
-    Proxy:type) value='load-balance' ;;
-    Fast:type) value='url-test' ;;
+    backup:carrier) value="${TEST_BACKUP_CARRIER:-}" ;;
+    tokyo:enabled) value='1' ;;
+    tokyo:name) value='Tokyo' ;;
+    tokyo:server) value='203.0.113.30:18443' ;;
+    tokyo:server_name) value='tokyo.example.test' ;;
+    tokyo:server_pin) value='sha256:2222222222222222222222222222222222222222222222222222222222222222' ;;
+    tokyo:auth) value='tokyo-secret-long' ;;
+    Proxy:type) value="${TEST_PROXY_GROUP_TYPE:-load-balance}" ;;
+    Fast:type) value="${TEST_FAST_GROUP_TYPE:-url-test}" ;;
     Fast:url_test_url) value='http://www.gstatic.com/generate_204' ;;
     Fast:url_test_interval_seconds) value='60' ;;
     Fast:url_test_timeout_ms) value='3000' ;;
@@ -106,6 +114,9 @@ config_list_foreach() {
     Proxy:node)
       "$callback" hk-1
       "$callback" backup
+      if [ "${TEST_MIXED_CARRIER_POOL:-0}" -eq 1 ]; then
+        "$callback" tokyo
+      fi
       ;;
     Fast:node)
       "$callback" backup
@@ -124,6 +135,9 @@ config_foreach() {
     node)
       "$callback" backup
       "$callback" hk-1
+      if [ "${TEST_MIXED_CARRIER_POOL:-0}" -eq 1 ]; then
+        "$callback" tokyo
+      fi
       ;;
     group)
       "$callback" Proxy
@@ -519,6 +533,7 @@ grep -q '"server_name":"node.example.test"' "$RUNTIME_CONFIG"
 grep -q '"pin":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"' "$RUNTIME_CONFIG"
 ! grep -q '"server_pin"' "$RUNTIME_CONFIG"
 grep -q '"auth":"node-secret-with-\\"quote\\"-and-\\\\slash"' "$RUNTIME_CONFIG"
+! grep -Fq '"carrier":' "$RUNTIME_CONFIG" || fail "legacy QUIC node config gained a carrier field"
 grep -Fq '"port_hopping":{"ports":[10443,20443],"interval_seconds":120}' "$RUNTIME_CONFIG"
 grep -q '"type":"load-balance"' "$RUNTIME_CONFIG"
 grep -q '"nodes":\["Hong Kong 1","Backup"\]' "$RUNTIME_CONFIG"
@@ -534,6 +549,264 @@ grep -Fq '"forwards":[{"network":"udp","local":"127.0.0.1:15353","target":"9.9.9
 grep -Fq '"transparent_tcp":[{"local":"0.0.0.0:12345"}]' "$RUNTIME_CONFIG"
 ! grep -Fq '"transparent_udp":[{"local":"0.0.0.0:12346"}]' "$RUNTIME_CONFIG"
 test -f "$GEO_RUNTIME_RULESETS_DIR/cn-ip.cidr"
+
+(
+  RUNTIME_NEXT_CONFIG=$RUNTIME_DIR/carrier-candidate.json
+  legacy_candidate=$RUNTIME_DIR/legacy-carrier.json
+  cp "$RUNTIME_CONFIG" "$legacy_candidate"
+  TEST_PRIMARY_CARRIER=quic
+  generate_runtime_candidate
+  cmp -s "$legacy_candidate" "$RUNTIME_NEXT_CONFIG" || fail "explicit QUIC changed legacy runtime JSON"
+
+  CANDY_CLIENT_BIN=$runtime_dir/candy-client-carrier-fixture
+  export CANDY_PASSIVE_STATUS_FILE
+  jsonfilter() {
+    case "$4" in
+      '@.nodes[*].carrier') sed -n 's/.*"carrier":"\([^"]*\)".*/\1/p' "$2" ;;
+      *) return 1 ;;
+    esac
+  }
+  cat > "$CANDY_CLIENT_BIN" <<'EOF'
+#!/bin/sh
+[ "$1" = --config ] && [ "$3" = --format ] && [ "$4" = candy-json ] && [ "$5" = --check-config ] || exit 2
+[ -z "${CANDY_PASSIVE_STATUS_FILE+x}" ] || exit 2
+if [ "${TEST_LEGACY_CORE:-0}" -eq 1 ] && grep -Fq '"carrier":' "$2"; then
+  printf '%s\n' 'unknown field carrier' >&2
+  exit 1
+fi
+if [ "${TEST_SINGLE_NODE_CORE:-0}" -eq 1 ] && grep -Fq '"name":"Hong Kong 1","key_id":' "$2"; then
+  printf '%s\n' 'managed TCP or auto requires exactly one node' >&2
+  exit 1
+fi
+if [ -n "${TEST_CORE_MIXED_CANDIDATE:-}" ]; then
+  cmp -s "$TEST_CORE_MIXED_CANDIDATE" "$2" || exit 2
+fi
+EOF
+  chmod 0755 "$CANDY_CLIENT_BIN"
+  for TEST_BACKUP_CARRIER in tcp auto; do
+    generate_runtime_candidate
+    grep -Fq "\"carrier\":\"$TEST_BACKUP_CARRIER\",\"port_hopping\":{\"ports\":[],\"interval_seconds\":300}" "$RUNTIME_NEXT_CONFIG" ||
+      fail "$TEST_BACKUP_CARRIER did not propagate to the selected node"
+    [ "$(grep -Fo '"carrier":' "$RUNTIME_NEXT_CONFIG" | wc -l)" -eq 1 ] || fail "carrier leaked into another node"
+    validate_runtime_candidate
+    if TEST_LEGACY_CORE=1 validate_runtime_candidate; then
+      fail "runtime activation preflight accepted an unsupported carrier"
+    fi
+    if TEST_SINGLE_NODE_CORE=1 validate_runtime_candidate; then
+      fail "runtime activation preflight ignored an older Core mixed-node restriction"
+    fi
+    cmp -s "$legacy_candidate" "$RUNTIME_CONFIG" || fail "carrier preflight modified the active config"
+  done
+  TEST_PRIMARY_CARRIER=tcp
+  TEST_BACKUP_CARRIER=auto
+  generate_runtime_candidate
+  grep -Eq '"name":"Hong Kong 1","key_id":[^}]+"carrier":"tcp"' "$RUNTIME_NEXT_CONFIG" || fail "mixed carrier did not preserve primary node mode"
+  grep -Eq '"name":"Backup","key_id":[^}]+"carrier":"auto"' "$RUNTIME_NEXT_CONFIG" || fail "mixed carrier did not preserve backup node mode"
+  grep -Fq '"name":"Proxy","type":"load-balance","nodes":["Hong Kong 1","Backup"]' "$RUNTIME_NEXT_CONFIG" || fail "mixed carrier changed group projection"
+  TEST_PRIMARY_ENABLED=0 TEST_PROXY_GROUP_TYPE=select TEST_FAST_GROUP_TYPE=select \
+    TEST_UDP_CLIENT_MULTIPLIER=1 TEST_UDP_SERVER_MULTIPLIER=1 generate_runtime_candidate
+  TEST_SINGLE_NODE_CORE=1 validate_runtime_candidate || fail "compatible Auto candidate did not pass single-node Core preflight"
+  ! grep -Fq '"name":"Hong Kong 1","key_id":' "$RUNTIME_NEXT_CONFIG" || fail "disabled mixed-carrier node leaked into the candidate"
+  TEST_MIXED_CARRIER_POOL=1
+  TEST_UDP_CLIENT_MULTIPLIER=1
+  TEST_UDP_SERVER_MULTIPLIER=1
+  generate_runtime_candidate
+  grep -Fq '"name":"Tokyo","key_id":' "$RUNTIME_NEXT_CONFIG" || fail "mixed carrier pool lost the default QUIC node"
+  [ "$(grep -Fo '"carrier":' "$RUNTIME_NEXT_CONFIG" | wc -l)" -eq 2 ] || fail "mixed carrier pool changed the default QUIC node encoding"
+  grep -Fq '"name":"Proxy","type":"load-balance","nodes":["Hong Kong 1","Backup","Tokyo"]' "$RUNTIME_NEXT_CONFIG" ||
+    fail "mixed carrier pool changed the load-balance group"
+  grep -Fq '"name":"Fast","type":"url-test","nodes":["Backup","Hong Kong 1"]' "$RUNTIME_NEXT_CONFIG" ||
+    fail "mixed carrier pool changed the URL-test group"
+  mixed_candidate=$RUNTIME_DIR/carrier-mixed-expected.json
+  cp "$RUNTIME_NEXT_CONFIG" "$mixed_candidate"
+  RUNTIME_CONFIG=$RUNTIME_DIR/carrier-active.json
+  CANDY_SERVICE_LOCK_DIR=$runtime_dir/carrier-service.lock
+  mkdir -m 0700 "$CANDY_SERVICE_LOCK_DIR"
+  cp "$legacy_candidate" "$RUNTIME_CONFIG"
+  candy_process_running() { return 0; }
+  migrate_legacy_config() { :; }
+  migrate_candy_node_rule_targets() { :; }
+  migrate_reserved_dns_forward() { :; }
+  stop_ordinary_supervision() { printf '%s\n' 'stop ordinary' >> "$runtime_dir/carrier-restarts"; }
+  stop_candy_clients_for_fail_open() { return 0; }
+  sdwan_runtime_state() { fail "carrier restart touched SD-WAN state"; }
+  start_sdwan_supervision() { fail "carrier restart started signed SD-WAN"; }
+  stop_sdwan_data_plane() { fail "carrier restart stopped signed SD-WAN"; }
+  validate_runtime_candidate() {
+    (RUNTIME_CONFIG=$1; validate_runtime_config) || return 1
+    cp "$1" "$runtime_dir/carrier-preflight.json"
+    printf '%s\n' '{}' > "$RUNTIME_NEXT_CONFIG"
+  }
+  CANDY_INIT_SELF=carrier_init_fixture
+  carrier_init_fixture() {
+    [ "$1" = start ] && [ "$2" = ordinary-only ] || fail "carrier restart used full service lifecycle"
+    printf '%s\n' "$3" >> "$runtime_dir/carrier-restarts"
+    case "$3" in
+      carrier-candidate)
+        cmp -s "$RUNTIME_CONFIG" "$runtime_dir/carrier-preflight.json" || fail "launch differs from preflight candidate"
+        [ "${TEST_CARRIER_START_FAILURE:-0}" -eq 0 ]
+        ;;
+      carrier-restore)
+        cmp -s "$RUNTIME_CONFIG" "$legacy_candidate" || fail "rollback launched different runtime config"
+        ;;
+      *) fail "unrecognized carrier start" ;;
+    esac
+  }
+  if TEST_LEGACY_CORE=1 reload_runtime_locked; then
+    fail "reload accepted mixed configuration on Core without carrier support"
+  fi
+  if TEST_SINGLE_NODE_CORE=1 reload_runtime_locked; then
+    fail "reload accepted mixed configuration on single-node Core"
+  fi
+  [ ! -e "$runtime_dir/carrier-restarts" ] || fail "rejected carrier restarted the service"
+  cmp -s "$legacy_candidate" "$RUNTIME_CONFIG" || fail "rejected carrier replaced the active configuration"
+  TEST_CORE_MIXED_CANDIDATE="$mixed_candidate" reload_runtime_locked || fail "reload did not apply validated mixed configuration"
+  printf '%s\n' 'stop ordinary' carrier-candidate | cmp -s - "$runtime_dir/carrier-restarts" || fail "successful candidate did not replace only ordinary Core"
+  cmp -s "$runtime_dir/carrier-preflight.json" "$RUNTIME_CONFIG" || fail "active configuration differs from validated candidate"
+  cmp -s "$mixed_candidate" "$RUNTIME_CONFIG" || fail "supported Core did not activate the entire mixed node pool"
+  test ! -e "$CANDY_SERVICE_LOCK_DIR/carrier.previous"
+  cp "$legacy_candidate" "$RUNTIME_CONFIG"
+  : > "$runtime_dir/carrier-restarts"
+  if TEST_CARRIER_START_FAILURE=1 reload_runtime_locked; then
+    fail "failed candidate was reported as activated"
+  fi
+  printf '%s\n' 'stop ordinary' carrier-candidate 'stop ordinary' carrier-restore | cmp -s - "$runtime_dir/carrier-restarts" ||
+    fail "failed candidate did not restart previous ordinary Core"
+  cmp -s "$legacy_candidate" "$RUNTIME_CONFIG" || fail "failed candidate did not restore active configuration"
+  test ! -e "$CANDY_SERVICE_LOCK_DIR/carrier.previous"
+  : > "$runtime_dir/carrier-restarts"
+  fail_open_locked() { printf 'fail-open %s %s\n' "$1" "$2" >> "$runtime_dir/carrier-restarts"; }
+  carrier_init_fixture() {
+    [ "$1" = start ] && [ "$2" = ordinary-only ] && [ "$3" = carrier-candidate ] || fail "attempted to reapply unknown previous network policy"
+    printf '%s\n' "$3" >> "$runtime_dir/carrier-restarts"
+    : > "$CANDY_SERVICE_LOCK_DIR/carrier.policy"
+    return 1
+  }
+  if reload_runtime_locked; then
+    fail "failed network policy was reported as activated"
+  fi
+  printf '%s\n' 'stop ordinary' carrier-candidate 'stop ordinary' 'fail-open carrier_policy_recovery_failed ordinary' |
+    cmp -s - "$runtime_dir/carrier-restarts" || fail "partly applied network policy did not fail open safely"
+  cmp -s "$legacy_candidate" "$RUNTIME_CONFIG" || fail "failed policy did not restore previous Core configuration"
+  test ! -e "$CANDY_SERVICE_LOCK_DIR/carrier.policy"
+  generate_runtime_candidate
+  cp "$RUNTIME_NEXT_CONFIG" "$legacy_candidate"
+  TEST_BACKUP_CARRIER=invalid
+  if generate_runtime_candidate; then
+    fail "runtime generation accepted an invalid node carrier"
+  fi
+  cmp -s "$legacy_candidate" "$RUNTIME_NEXT_CONFIG" || fail "invalid carrier replaced the candidate"
+)
+
+(
+  CANDY_SERVICE_LOCK_DIR=$runtime_dir/prepared-carrier.lock
+  mkdir -m 0700 "$CANDY_SERVICE_LOCK_DIR"
+  : > "$CANDY_SERVICE_LOCK_DIR/carrier.previous"
+  clear_passive_status() { :; }
+  write_lifecycle_state() { :; }
+  rotate_log_file() { :; }
+  chmod() { :; }
+  chown() { :; }
+  generate_config() { fail "prepared carrier startup regenerated its runtime configuration"; }
+  sdwan_runtime_state() { fail "prepared carrier startup touched signed SD-WAN"; }
+  sdwan_candidate_ready() { fail "prepared carrier startup read signed SD-WAN"; }
+  start_sdwan_supervision() { fail "prepared carrier startup started signed SD-WAN"; }
+  migrate_legacy_config() { fail "prepared carrier startup mutated UCI"; }
+  validate_runtime_config() { return 0; }
+  ensure_no_existing_candy_client_before_start() { return 0; }
+  procd_open_instance() { printf '%s\n' "$1" >> "$runtime_dir/prepared-carrier.instances"; }
+  procd_set_param() { :; }
+  procd_close_instance() { :; }
+  start_provider_updater() { :; }
+  CANDY_READY_FILE=$runtime_dir/prepared-carrier.ready
+  wait_for_current_readiness() { return 1; }
+  abort_failed_start() { : > "$runtime_dir/prepared-carrier.aborted"; }
+  cleanup_failed_start() { fail "pre-readiness failure removed applied ordinary policy"; }
+  start_service ordinary-only carrier-candidate || fail "prepared startup did not submit Core"
+  if service_started; then fail "not-ready prepared startup succeeded"; fi
+  test -e "$runtime_dir/prepared-carrier.aborted"
+  test ! -e "$CANDY_SERVICE_LOCK_DIR/carrier.policy"
+  wait_for_current_readiness() { return 0; }
+  network_apply() { fail "rollback of a not-ready candidate changed network policy"; }
+  refresh_node_status_fast() { :; }
+  clear_fault_state() { :; }
+  start_service ordinary-only carrier-restore || fail "prepared restore did not submit Core"
+  service_started || fail "prepared restore rejected authenticated Core"
+  printf '%s\n' ordinary watchdog ordinary watchdog | cmp -s - "$runtime_dir/prepared-carrier.instances" ||
+    fail "prepared start modified signed procd instances"
+)
+
+(
+  RUNTIME_CONFIG=$RUNTIME_DIR/carrier-launch.json
+  CANDY_GENERATION_FILE=$RUNTIME_DIR/carrier-generation
+  CANDY_CLIENT_BIN=$runtime_dir/candy-client-launch-fixture
+  export CANDY_PASSIVE_STATUS_FILE CANDY_READY_FILE
+  export LAUNCH_RECEIPT=$runtime_dir/carrier-launch.receipt
+  cat > "$CANDY_CLIENT_BIN" <<'EOF'
+#!/bin/sh
+printf '%s\n' "${CANDY_PASSIVE_STATUS_FILE-unset}" "$CANDY_READY_FILE" "$@" > "$LAUNCH_RECEIPT"
+EOF
+  chmod 0755 "$CANDY_CLIENT_BIN"
+  ensure_no_existing_candy_client_before_start() { return 0; }
+  clear_passive_status() { :; }
+  run_detached_direct_command() { :; }
+  jsonfilter() { sed -n 's/.*"carrier":"\([^"]*\)".*/\1/p' "$2"; }
+  for carrier in tcp auto; do
+    printf '{"nodes":[{"carrier":"%s"}]}\n' "$carrier" > "$RUNTIME_CONFIG"
+    run_client
+    printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json |
+      cmp -s - "$LAUNCH_RECEIPT" || fail "$carrier launch used QUIC-only flags or lost readiness"
+  done
+  printf '%s\n' '{"nodes":[{}]}' > "$RUNTIME_CONFIG"
+  run_client
+  [ "$(head -n 1 "$LAUNCH_RECEIPT")" = "$CANDY_PASSIVE_STATUS_FILE" ] || fail "QUIC launch lost passive health status"
+  for flag in --platform --congestion --candy-bbr-preset --passive-status-path --control-socket-path; do
+    grep -Fxq -- "$flag" "$LAUNCH_RECEIPT" || fail "QUIC launch lost $flag"
+  done
+)
+
+(
+  CANDY_LISTENER_WAIT_SECONDS=8
+  CANDY_STREAM_LISTENER_WAIT_SECONDS=30
+  CANDY_START_PHASE=submitted
+  runtime_uses_stream_carrier() { return 0; }
+  wait_for_current_readiness() { [ "$1" -eq 30 ] || fail "stream readiness excluded transport fallback budget"; }
+  network_apply() { :; }
+  refresh_node_status_fast() { :; }
+  write_lifecycle_state() { :; }
+  clear_fault_state() { :; }
+  service_started || fail "stream readiness was rejected"
+  CANDY_START_PHASE=submitted
+  runtime_uses_stream_carrier() { return 1; }
+  wait_for_current_readiness() { [ "$1" -eq 8 ] || fail "QUIC-only readiness wait changed"; }
+  service_started || fail "QUIC readiness was rejected"
+)
+
+(
+  RUNTIME_CONFIG=$RUNTIME_DIR/carrier-status.json
+  NODE_STATUS_FILE=$RUNTIME_DIR/carrier-status.output.json
+  printf '%s\n' '{"nodes":[{"name":"Hong Kong 1","carrier":"tcp"}]}' > "$RUNTIME_CONFIG"
+  jsonfilter() {
+    case "$4" in
+      '@.nodes[*].carrier') printf '%s\n' tcp ;;
+      '@.nodes[0].name') printf '%s\n' 'Hong Kong 1' ;;
+      '@.nodes[1].name') sed -n 's/.*"name":"\(Backup\)".*/\1/p' "$2" ;;
+      '@') cat "$2" ;;
+      *) return 1 ;;
+    esac
+  }
+  current_readiness() { return 0; }
+  refresh_node_status_fast running
+  grep -Fq '"id":"hk-1","state":"ready","name":"Hong Kong 1"' "$NODE_STATUS_FILE" || fail "authenticated stream node was not ready"
+  grep -Fq '"telemetry_status":"unavailable"' "$NODE_STATUS_FILE" || fail "stream node exposed unavailable passive telemetry"
+  printf '%s\n' '{"nodes":[{"name":"Hong Kong 1","carrier":"tcp"},{"name":"Backup","carrier":"auto"}]}' > "$RUNTIME_CONFIG"
+  refresh_node_status_fast running
+  grep -Fq '"id":"hk-1","state":"down","name":"Hong Kong 1"' "$NODE_STATUS_FILE" || fail "process readiness was treated as first-node health in a mixed pool"
+  current_readiness() { return 1; }
+  refresh_node_status_fast running
+  grep -Fq '"id":"hk-1","state":"down","name":"Hong Kong 1"' "$NODE_STATUS_FILE" || fail "stream node stayed ready after authentication loss"
+)
+
 refresh_node_status_fast "starting"
 test -f "$NODE_STATUS_FILE"
 grep -q '"nodes":\[' "$NODE_STATUS_FILE"
@@ -1475,6 +1748,56 @@ grep -Fx 'file:///tmp/provider' "$PROVIDER_ARGV_LOG" >/dev/null || fail "explici
   if cleanup_firewall; then
     fail "nft chain deletion failure was reported as success"
   fi
+)
+
+(
+  tproxy_dir=$runtime_dir/tproxy-table-test
+  mkdir -p "$tproxy_dir"
+  LOG_FILE=$tproxy_dir/candy.log
+  ip() {
+    printf '%s\n' "$*" >> "$tproxy_dir/ip.log"
+    case "$*" in
+      'rule show') return 0 ;;
+      'rule add fwmark 100 table 100') return 0 ;;
+      'route show table 100')
+        if [ -f "$tproxy_dir/route-error" ]; then
+          cat "$tproxy_dir/route-error" >&2
+          return 2
+        fi
+        if [ -f "$tproxy_dir/routes" ]; then
+          cat "$tproxy_dir/routes"
+          return 0
+        fi
+        printf '%s\n' 'Error: ipv4: FIB table does not exist.' 'Dump terminated' >&2
+        return 2
+        ;;
+      'route add local 0.0.0.0/0 dev lo table 100')
+        printf '%s\n' 'local default dev lo scope host' > "$tproxy_dir/routes"
+        ;;
+      'route del local 0.0.0.0/0 dev lo table 100')
+        sed -i '/^local \(default\|0\.0\.0\.0\/0\) dev lo scope host$/d' "$tproxy_dir/routes"
+        if [ ! -s "$tproxy_dir/routes" ]; then
+          rm "$tproxy_dir/routes"
+        fi
+        ;;
+      *) fail "unexpected TPROXY test ip call: $*" ;;
+    esac
+  }
+
+  apply_tproxy_policy 100 || fail "TPROXY activation failed on a new route table"
+  cleanup_tproxy_policy 100 || fail "TPROXY cleanup failed when the last route was removed"
+  test ! -e "$tproxy_dir/routes" || fail "TPROXY local default route survived cleanup"
+
+  printf '%s\n' 'local 0.0.0.0/0 dev lo scope host' 'local 192.0.2.5 dev lo scope host' 'default dev eth0' 'local default dev loo scope host' > "$tproxy_dir/routes"
+  cleanup_tproxy_policy 100 || fail "TPROXY cleanup failed with unrelated routes present"
+  printf '%s\n' 'local 192.0.2.5 dev lo scope host' 'default dev eth0' 'local default dev loo scope host' > "$tproxy_dir/expected"
+  cmp -s "$tproxy_dir/routes" "$tproxy_dir/expected" || fail "TPROXY cleanup modified unrelated routes"
+
+  printf '%s\n' 'RTNETLINK answers: Operation not permitted' > "$tproxy_dir/route-error"
+  if cleanup_tproxy_policy 100; then
+    fail "TPROXY cleanup hid a route inspection error"
+  fi
+  grep -F 'failed to inspect TPROXY local route table=100' "$LOG_FILE" >/dev/null
 )
 
 lock_race_dir=$(mktemp -d)
