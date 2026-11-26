@@ -123,12 +123,20 @@ o.placeholder = "203.0.113.10:18443"
 o.rmempty = false
 
 o = s:option(ListValue, "carrier", translate("Carrier"))
-o.description = translate("Select the carrier for this node. A compatible Core can use different carriers in the same node group. Applying a TCP or Auto configuration restarts the running proxy after Core validates it.")
-o:value("quic", translate("QUIC over UDP"))
-o:value("tcp", translate("TLS over TCP"))
-o:value("auto", translate("Auto (QUIC preferred)"))
-o.default = "quic"
+o.description = translate("Select UDP or TCP for this node. The Core chooses the encrypted transport details automatically. Applying a TCP configuration restarts the running proxy after Core validates it.")
+o:value("udp", translate("UDP"))
+o:value("tcp", translate("TCP"))
+o.default = "udp"
 o.rmempty = true
+function o.cfgvalue(self, section)
+	local value = ListValue.cfgvalue(self, section)
+	if value == "quic" then
+		self:value("quic", translate("Legacy UDP (preserved)"))
+	elseif value == "auto" then
+		self:value("auto", translate("Legacy dual carrier (preserved)"))
+	end
+	return value
+end
 
 o = s:option(Value, "server_name", translate("TLS server name"))
 o.datatype = "hostname"

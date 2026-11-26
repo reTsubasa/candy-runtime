@@ -44,16 +44,17 @@ defines the port for all enabled listeners.
 listen = "0.0.0.0:18443"
 
 [transport]
-carrier = "auto"
+carrier = "udp"
 ```
 
-The default `quic` mode listens on UDP. `tcp` listens on TCP. `auto` opens both
-listeners on the same port, so allow both inbound protocols. The Runtime health
+The public `udp` mode listens on UDP (internally using QUIC by default). `tcp`
+listens on TCP. Existing `quic` and `auto` values remain accepted for backwards
+compatibility; `auto` opens both listeners on the same port. The Runtime health
 check requires the listeners selected by this configuration. A Cloud public
 SD-WAN endpoint continues to identify a QUIC/UDP service.
 
 The default `features = ["recommended"]` grants PSK users the permissions
-required for `tcp` and `auto`. Custom per-user feature lists must include
+required for `tcp` and legacy `auto`. Custom per-user feature lists must include
 `proxy_traffic_v1` for TCP carrier access and `stream_udp_fallback` to carry UDP
 traffic on that carrier.
 

@@ -44,14 +44,14 @@ carrier=$(awk '
 		if (!closing || substr(value, closing + 1) !~ /^[[:space:]]*(#.*)?$/) exit 1
 		carrier = substr(value, 1, closing - 1)
 	}
-	END { print seen ? carrier : "quic" }
+	END { print seen ? carrier : "udp" }
 ' "$SERVER_CONFIG") || fail "server config has an invalid [transport] carrier"
 
 case "$carrier" in
-	quic) expected_listeners="UDP port $port" ;;
+	udp|quic) expected_listeners="UDP port $port" ;;
 	tcp) expected_listeners="TCP port $port" ;;
 	auto) expected_listeners="UDP port $port and TCP port $port" ;;
-	*) fail "server config [transport] carrier must be quic, tcp, or auto" ;;
+	*) fail "server config [transport] carrier must be udp or tcp" ;;
 esac
 port_hex=$(printf '%04X' "$port")
 
@@ -77,7 +77,7 @@ listener_ready() {
 
 listeners_ready() {
 	case "$carrier" in
-		quic) listener_ready udp -lun 07 ;;
+		udp|quic) listener_ready udp -lun 07 ;;
 		tcp) listener_ready tcp -ltn 0A ;;
 		auto) listener_ready udp -lun 07 && listener_ready tcp -ltn 0A ;;
 	esac

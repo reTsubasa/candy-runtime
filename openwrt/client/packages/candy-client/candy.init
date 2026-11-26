@@ -2568,8 +2568,8 @@ write_node_profile() {
 	config_get auth "$section" auth
 	config_get carrier "$section" carrier
 	case "$carrier" in
-		''|quic|tcp|auto) ;;
-		*) log_error "node=$node_name rejected carrier; expected quic, tcp, or auto"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;;
+		''|udp|quic|tcp|auto) ;;
+		*) log_error "node=$node_name rejected carrier; expected udp or tcp"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;;
 	esac
 	NODE_SECTION=$section
 	if ! validate_node_profile_placeholders "$node_name" "$server" "$server_name" "$key_id" "$server_pin" "$auth"; then

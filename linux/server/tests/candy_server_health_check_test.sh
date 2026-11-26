@@ -55,6 +55,10 @@ printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = "quic"' > "$con
 FAKE_UDP_LISTENER=1 "$health"
 expect_failure 'UDP port 8443' FAKE_TCP_LISTENER=1
 
+printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = "udp"' > "$config"
+FAKE_UDP_LISTENER=1 "$health"
+expect_failure 'UDP port 8443' FAKE_TCP_LISTENER=1
+
 cat > "$config" <<'EOF'
 listen = "[::]:8443"
 [transport] # Carrier for the public listener
@@ -73,7 +77,7 @@ expect_failure 'UDP port 8443 and TCP port 8443' FAKE_UDP_LISTENER=1
 expect_failure 'UDP port 8443 and TCP port 8443' FAKE_TCP_LISTENER=1
 
 printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = "unknown"' > "$config"
-expect_failure 'carrier must be quic, tcp, or auto' FAKE_TCP_LISTENER=1 FAKE_UDP_LISTENER=1
+expect_failure 'carrier must be udp or tcp' FAKE_TCP_LISTENER=1 FAKE_UDP_LISTENER=1
 
 printf '%s\n' 'listen = "0.0.0.0:8443"' '[transport]' 'carrier = tcp' > "$config"
 expect_failure 'invalid [transport] carrier' FAKE_TCP_LISTENER=1 FAKE_UDP_LISTENER=1

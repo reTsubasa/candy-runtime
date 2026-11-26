@@ -10,8 +10,9 @@ max_connection_age_ms = 86400000
 max_connection_bytes = 1099511627776
 
 [transport]
-# Choose "quic" (default), "tcp", or "auto".
-# carrier = "quic"
+# Choose the public carrier: "udp" (default) or "tcp".
+# Legacy "quic" and "auto" values remain accepted for existing deployments.
+# carrier = "udp"
 
 [[forwards]]
 network = "tcp"
