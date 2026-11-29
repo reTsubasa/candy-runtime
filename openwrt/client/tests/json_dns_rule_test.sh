@@ -16,6 +16,8 @@ done
 
 eval "$(sed -n '/^refresh_node_status()/,/^}/p' "$root/candy.init")"
 NODE_STATUS_FILE=$tmp/status.json
+RUNTIME_CONFIG=$tmp/runtime.json
+printf '%s\n' '{}' > "$RUNTIME_CONFIG"
 CANDY_VERSION=0.4.0
 CANDY_RELEASE=154
 atomic_temp_path() { printf '%s\n' "$1.next"; }
