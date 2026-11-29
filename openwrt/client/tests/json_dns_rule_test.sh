@@ -14,7 +14,7 @@ for source in candy.init candy-core-manager candy-update-manager; do
   jq -e --rawfile expected "$tmp/input" '. == $expected' "$tmp/encoded" >/dev/null
 done
 
-eval "$(sed -n '/^refresh_node_status()/,/^}/p' "$root/candy.init")"
+eval "$(sed -n '/^runtime_uses_stream_carrier()/,/^}/p; /^refresh_node_status()/,/^}/p' "$root/candy.init")"
 NODE_STATUS_FILE=$tmp/status.json
 RUNTIME_CONFIG=$tmp/runtime.json
 printf '%s\n' '{}' > "$RUNTIME_CONFIG"
@@ -28,7 +28,12 @@ write_dns_status() { printf '%s' '"dns":{}'; }
 write_geo_status() { printf '%s' '"geo":{}'; }
 write_gfwlist_status() { printf '%s' '"gfwlist":{}'; }
 write_diagnostics_status() { printf '"diagnostics":'; json_string 'event="node_connect_failed"'; }
-jsonfilter() { jq -e . "$2"; }
+jsonfilter() {
+  case "$*" in
+    *'@.nodes[*].carrier'*) jq -r '.nodes[]?.carrier // empty' "$2" ;;
+    *) jq -e . "$2" ;;
+  esac
+}
 log_error() { printf '%s\n' "$*" >> "$tmp/errors"; }
 refresh_node_status running
 jq -e '.release == "154" and .diagnostics == "event=\"node_connect_failed\""' "$NODE_STATUS_FILE" >/dev/null

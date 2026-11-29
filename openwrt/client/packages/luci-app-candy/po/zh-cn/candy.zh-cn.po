@@ -15,6 +15,12 @@ msgstr ""
 msgid "Add rule"
 msgstr "添加规则"
 
+msgid "Legacy UDP (preserved)"
+msgstr "旧版 UDP（保留）"
+
+msgid "Legacy dual carrier (preserved)"
+msgstr "旧版双传输（保留）"
+
 msgid "Advanced"
 msgstr "高级"
 
