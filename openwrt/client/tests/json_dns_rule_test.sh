@@ -28,11 +28,11 @@ write_gfwlist_status() { printf '%s' '"gfwlist":{}'; }
 write_diagnostics_status() { printf '"diagnostics":'; json_string 'event="node_connect_failed"'; }
 jsonfilter() { jq -e . "$2"; }
 log_error() { printf '%s\n' "$*" >> "$tmp/errors"; }
-refresh_node_status
+refresh_node_status running
 jq -e '.release == "154" and .diagnostics == "event=\"node_connect_failed\""' "$NODE_STATUS_FILE" >/dev/null
 cp "$NODE_STATUS_FILE" "$tmp/previous.json"
 write_diagnostics_status() { printf '%s' '"diagnostics":"invalid"quote"'; }
-if refresh_node_status; then echo 'Malformed status was published' >&2; exit 1; fi
+if refresh_node_status running; then echo 'Malformed status was published' >&2; exit 1; fi
 cmp "$NODE_STATUS_FILE" "$tmp/previous.json"
 grep -q 'code=status_json_invalid' "$tmp/errors"
 
