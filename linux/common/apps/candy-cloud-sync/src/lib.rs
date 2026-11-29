@@ -5378,16 +5378,34 @@ fn validate_cached_cloud_endpoints(
 }
 
 fn resolve_cloud_endpoints(state_dir: &Path, cloud: &Url) -> Result<Vec<SocketAddr>> {
+    resolve_cloud_endpoints_with(state_dir, cloud, |host, port| {
+        (host, port)
+            .to_socket_addrs()
+            .map(|resolved| {
+                resolved
+                    .filter(usable_cloud_endpoint)
+                    .take(MAX_CLOUD_ENDPOINTS + 1)
+                    .collect()
+            })
+    })
+}
+
+fn resolve_cloud_endpoints_with(
+    state_dir: &Path,
+    cloud: &Url,
+    resolve: impl FnOnce(&str, u16) -> std::io::Result<Vec<SocketAddr>>,
+) -> Result<Vec<SocketAddr>> {
     let host = cloud.host_str().context("Cloud URL has no host")?;
     let port = cloud
         .port_or_known_default()
         .context("Cloud URL has no known port")?;
-    let resolution = (host, port).to_socket_addrs();
+    let resolution = resolve(host, port);
     let mut addresses = resolution
         .as_ref()
         .map(|resolved| {
             resolved
-                .clone()
+                .iter()
+                .copied()
                 .filter(usable_cloud_endpoint)
                 .take(MAX_CLOUD_ENDPOINTS + 1)
                 .collect::<Vec<_>>()
@@ -9328,12 +9346,45 @@ default via 192.0.2.1 dev eth0 proto static
         .unwrap();
 
         assert_eq!(
-            resolve_cloud_endpoints(directory.path(), &cloud).unwrap(),
+            resolve_cloud_endpoints_with(directory.path(), &cloud, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS unavailable",
+                ))
+            })
+            .unwrap(),
             vec![cached]
         );
 
         let wrong_cloud = Url::parse("https://other.example.invalid").unwrap();
-        assert!(resolve_cloud_endpoints(directory.path(), &wrong_cloud).is_err());
+        assert!(
+            resolve_cloud_endpoints_with(directory.path(), &wrong_cloud, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "DNS unavailable",
+                ))
+            })
+            .is_err()
+        );
+
+        let fresh = "203.0.113.19:443".parse().unwrap();
+        assert_eq!(
+            resolve_cloud_endpoints_with(directory.path(), &cloud, |host, port| {
+                assert_eq!((host, port), ("cloud.example.invalid", 443));
+                Ok(vec![fresh])
+            })
+            .unwrap(),
+            vec![fresh]
+        );
+        let cache = read_bounded_json(
+            &directory.path().join(CLOUD_ENDPOINT_CACHE),
+            MAX_PROFILE_BYTES,
+        )
+        .unwrap();
+        assert_eq!(
+            validate_cached_cloud_endpoints(cache, "cloud.example.invalid", 443).unwrap(),
+            vec![fresh]
+        );
     }
 
     #[test]
