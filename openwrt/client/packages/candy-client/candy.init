@@ -2556,7 +2556,7 @@ write_group() {
 
 write_node_profile() {
 	local section="$1"
-	local enabled node_name key_id server server_name server_pin auth carrier port_hopping_interval
+	local enabled node_name key_id server server_name server_pin auth carrier internal_profile internal_profile_digest port_hopping_interval
 	config_get_bool enabled "$section" enabled 1
 	config_get server "$section" server
 	[ "$enabled" -eq 1 ] || return 0
@@ -2567,10 +2567,20 @@ write_node_profile() {
 	config_get server_pin "$section" server_pin
 	config_get auth "$section" auth
 	config_get carrier "$section" carrier
+	config_get internal_profile "$section" internal_profile
+	config_get internal_profile_digest "$section" internal_profile_digest
 	case "$carrier" in
 		''|udp|quic|tcp|auto) ;;
 		*) log_error "node=$node_name rejected carrier; expected udp or tcp"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;;
 	esac
+	if [ -n "$internal_profile" ] || [ -n "$internal_profile_digest" ]; then
+		[ "$carrier" = tcp ] || { log_error "node=$node_name internal profile requires tcp carrier"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
+		[ "$internal_profile" = tcp-h2-v1 ] || { log_error "node=$node_name rejected unknown internal profile"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
+		case "$internal_profile_digest" in
+			*[!a-f0-9]*|'') log_error "node=$node_name rejected invalid internal profile digest"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;;
+		esac
+		[ "${#internal_profile_digest}" -eq 64 ] || { log_error "node=$node_name rejected invalid internal profile digest length"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
+	fi
 	NODE_SECTION=$section
 	if ! validate_node_profile_placeholders "$node_name" "$server" "$server_name" "$key_id" "$server_pin" "$auth"; then
 		CANDY_CONFIG_PLACEHOLDER_ERROR=1
@@ -2597,6 +2607,12 @@ write_node_profile() {
 			json_string "$carrier"
 			;;
 	esac
+	if [ -n "$internal_profile" ]; then
+		printf ',"internal-profile":'
+		json_string "$internal_profile"
+		printf ',"internal-profile-digest":'
+		json_string "$internal_profile_digest"
+	fi
 	config_get port_hopping_interval "$section" port_hopping_interval_seconds 300
 	case "$port_hopping_interval" in ''|*[!0-9]*) log_error "node=$node_name rejected invalid port hopping interval: $port_hopping_interval"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;; esac
 	[ "$port_hopping_interval" -ge 30 ] && [ "$port_hopping_interval" -le 86400 ] || { log_error "node=$node_name rejected port hopping interval outside 30..86400: $port_hopping_interval"; CANDY_CONFIG_NODE_ERROR=1; return 0; }

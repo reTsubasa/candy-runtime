@@ -77,6 +77,8 @@ config_get() {
     hk-1:server_pin) value='sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789' ;;
     hk-1:auth) value='node-secret-with-"quote"-and-\slash' ;;
     hk-1:carrier) value="${TEST_PRIMARY_CARRIER:-}" ;;
+    hk-1:internal_profile) value="${TEST_PRIMARY_INTERNAL_PROFILE:-}" ;;
+    hk-1:internal_profile_digest) value="${TEST_PRIMARY_INTERNAL_PROFILE_DIGEST:-}" ;;
     hk-1:port_hopping_interval_seconds) value='120' ;;
     backup:enabled) value='1' ;;
     backup:name) value='Backup' ;;
@@ -534,6 +536,7 @@ grep -q '"pin":"sha256:abcdef0123456789abcdef0123456789abcdef0123456789abcdef012
 ! grep -q '"server_pin"' "$RUNTIME_CONFIG"
 grep -q '"auth":"node-secret-with-\\"quote\\"-and-\\\\slash"' "$RUNTIME_CONFIG"
 ! grep -Fq '"carrier":' "$RUNTIME_CONFIG" || fail "legacy QUIC node config gained a carrier field"
+! grep -Fq '"internal-profile"' "$RUNTIME_CONFIG" || fail "unset internal profile changed legacy node JSON"
 grep -Fq '"port_hopping":{"ports":[10443,20443],"interval_seconds":120}' "$RUNTIME_CONFIG"
 grep -q '"type":"load-balance"' "$RUNTIME_CONFIG"
 grep -q '"nodes":\["Hong Kong 1","Backup"\]' "$RUNTIME_CONFIG"
@@ -549,6 +552,29 @@ grep -Fq '"forwards":[{"network":"udp","local":"127.0.0.1:15353","target":"9.9.9
 grep -Fq '"transparent_tcp":[{"local":"0.0.0.0:12345"}]' "$RUNTIME_CONFIG"
 ! grep -Fq '"transparent_udp":[{"local":"0.0.0.0:12346"}]' "$RUNTIME_CONFIG"
 test -f "$GEO_RUNTIME_RULESETS_DIR/cn-ip.cidr"
+
+(
+  TEST_PRIMARY_CARRIER=tcp
+  TEST_PRIMARY_INTERNAL_PROFILE=tcp-h2-v1
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=$(printf '%064d' 0 | tr 0 a)
+  generate_config || fail "valid internal H2 metadata was rejected"
+  grep -Fq '"internal-profile":"tcp-h2-v1","internal-profile-digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$RUNTIME_CONFIG" ||
+    fail "valid internal H2 metadata was not emitted"
+
+  TEST_PRIMARY_INTERNAL_PROFILE=unknown-profile
+  if generate_config; then fail "unknown internal profile was accepted"; fi
+  TEST_PRIMARY_INTERNAL_PROFILE=tcp-h2-v1
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=
+  if generate_config; then fail "incomplete internal profile pair was accepted"; fi
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789
+  if generate_config; then fail "uppercase internal profile digest was accepted"; fi
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  if generate_config; then fail "short internal profile digest was accepted"; fi
+  TEST_PRIMARY_CARRIER=
+  TEST_PRIMARY_INTERNAL_PROFILE=
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=
+  generate_config || fail "legacy config could not be regenerated after metadata validation"
+)
 
 (
   RUNTIME_NEXT_CONFIG=$RUNTIME_DIR/carrier-candidate.json
