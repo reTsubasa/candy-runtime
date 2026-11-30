@@ -42,7 +42,7 @@ Idle readiness, loss detection and profile-aware telemetry remain required.
 
 | Boundary | Required production change |
 | --- | --- |
-| Core multinode client | Extend `SelectedCarrier`/managed transport supervision, TCP and DNS routing, readiness and status to carry the same internal implementation identity. |
+| Core multinode client | Staged PSK metadata, H2 selection, authenticated publication, ordinary TCP and DNS-over-TCP routing are implemented; GOAWAY reconnect, mixed native UDP routing and passive H2 status remain required. |
 | Core ordinary server | Select H2 through authenticated deployment capability metadata, with existing target authorization and Runtime session ownership. |
 | Runtime Cloud discovery | Carry authenticated profile ID/version/digest and supported network/authentication capabilities into compiled node identity and configuration fingerprints. |
 | Runtime Cloud Grant | Implement the H2 Cloud Grant proof and authorization contract; never render a PSK in place of a Cloud Grant. |
@@ -57,6 +57,12 @@ The current process API forwards protocol options to Core and cannot infer or
 authorize a profile switch from `carrier = tcp` alone.
 
 ## Required acceptance
+
+The staged Core routing run reports four real TLS/H2 tests passed, including an
+ordinary JSON node through the multinode listener, exact TCP half-close, DNS
+framing and route selection, publication ownership and node withdrawal after
+server loss. These targeted tests do not establish continuous GOAWAY recovery,
+mixed UDP routing, OpenWrt deployment activation or production release readiness.
 
 Real Meta outbound tests must traverse `NewCandy` and `DialContext`, rather than
 only the standalone H2 transport helper. Verify exact concurrent payloads and
