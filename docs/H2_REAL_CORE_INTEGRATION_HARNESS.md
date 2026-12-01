@@ -39,7 +39,7 @@ infrastructure is available.
 Windows PowerShell:
 
 ```powershell
-cd C:\Users\hyc\Documents\candy\candy-runtime
+cd path\to\candy-runtime
 .\scripts\h2_real_core_integration_test.ps1
 ```
 
