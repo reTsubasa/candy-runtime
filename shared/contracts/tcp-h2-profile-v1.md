@@ -32,13 +32,15 @@ Core's signed bundle profile advertises PSK and scoped `cloud_grant_v1` for its
 byte-stream process path. Meta advertises PSK only; it must not claim CloudGrant
 support even though the profile ID and digest match.
 
-The staged Meta implementation opens a separate connection per target. Challenge
-and target proof use the same verified connection and exporter. Target proof
-binds profile digest, request path, session ID, and canonical target. It neither
-retries an ambiguous request nor replays a business session. Read/write
-deadlines may bound application operations; there is no added data rate or
-session lifetime cap. Per-target TLS cost means connection pooling and throughput
-acceptance remain blockers.
+The Meta implementation pools verified TLS/H2 connections across targets.
+Challenge and target proof are serialized on the same connection and exporter,
+while admitted data streams run concurrently. Target proof binds profile digest,
+request path, session ID, and canonical target. Failed or interrupted
+authentication retires that connection and lets existing sibling streams drain;
+normal GOAWAY also replaces only new admission. Neither path retries an ambiguous
+request or replays business data. Stream deadlines do not modify the shared
+socket deadline. There is no added data rate or session lifetime cap. WAN
+throughput acceptance remains required.
 
 The staged Meta path does not publish an authenticated passive transport status
 or readiness record. Its native `ClientStatus` view is empty. Runtime health and
