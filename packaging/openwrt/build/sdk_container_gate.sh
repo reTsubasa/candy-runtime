@@ -250,6 +250,12 @@ docker run --rm --platform linux/amd64 \
       --exclude dist \
       /workspace/ /tmp/workspace/
     rsync -a --delete /openwrt-sdk/ /tmp/openwrt-sdk/
+    # Windows-mounted SDK caches materialize the libfakeroot.so symlink as a
+    # zero-byte regular file. Recreate it inside Linux before APK packaging.
+    if [ -s /tmp/openwrt-sdk/staging_dir/host/lib/libfakeroot-0.so ] &&
+       [ ! -L /tmp/openwrt-sdk/staging_dir/host/lib/libfakeroot.so ]; then
+      ln -sf libfakeroot-0.so /tmp/openwrt-sdk/staging_dir/host/lib/libfakeroot.so
+    fi
     if [ "${FORCE:-0}" = "1" ]; then
       mkdir -p /tmp/openwrt-sdk/staging_dir/host
       touch /tmp/openwrt-sdk/staging_dir/host/.prereq-build
