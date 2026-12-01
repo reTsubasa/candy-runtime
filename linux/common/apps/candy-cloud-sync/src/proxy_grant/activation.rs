@@ -207,6 +207,7 @@ impl PreparedProxyActivation {
             .spawn()
             .context("start proxy H2 Core process")?;
         let pid = child.id();
+        let start_tick = process_start_tick(pid).context("read proxy process start tick")?;
         let expires = report.expires_at_unix;
         let watched = readiness.clone();
         let watched_lease = lease_path.clone();
@@ -215,14 +216,14 @@ impl PreparedProxyActivation {
         let stop = thread::spawn(move || {
             while unix_now() < expires
                 && !watchdog_stop.load(Ordering::Acquire)
-                && process_is_alive(pid)
+                && process_matches(pid, start_tick)
             {
                 thread::sleep(Duration::from_millis(100));
             }
             if watchdog_stop.load(Ordering::Acquire) {
                 return;
             }
-            if process_is_alive(pid) {
+            if process_matches(pid, start_tick) {
                 unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
             }
             withdraw_lease(&watched_lease, &watched);
@@ -369,7 +370,21 @@ fn unix_now() -> u64 {
         .map_or(0, |value| value.as_secs())
 }
 
-fn process_is_alive(pid: u32) -> bool {
+fn process_start_tick(pid: u32) -> Result<u64> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))
+        .with_context(|| format!("read /proc/{pid}/stat"))?;
+    let (_, fields) = stat
+        .rsplit_once(") ")
+        .context("parse process stat command name")?;
+    fields
+        .split_whitespace()
+        .nth(19)
+        .context("process stat has no start tick")?
+        .parse()
+        .context("parse process start tick")
+}
+
+fn process_matches(pid: u32, expected_start_tick: u64) -> bool {
     if pid == 0 {
         return false;
     }
@@ -379,15 +394,21 @@ fn process_is_alive(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
     {
         let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            return true;
+            return false;
         };
         let Some((_, fields)) = stat.rsplit_once(") ") else {
             return false;
         };
         fields.split_whitespace().next() != Some("Z")
+            && fields
+                .split_whitespace()
+                .nth(19)
+                .and_then(|value| value.parse::<u64>().ok())
+                == Some(expected_start_tick)
     }
     #[cfg(not(target_os = "linux"))]
     {
+        let _ = expected_start_tick;
         true
     }
 }
@@ -504,8 +525,10 @@ mod tests {
     fn watchdog_liveness_probe_detects_an_exited_process() {
         let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
         let pid = child.id();
+        let start_tick = process_start_tick(pid).unwrap();
+        assert!(process_matches(pid, start_tick));
         child.wait().unwrap();
-        assert!(!process_is_alive(pid));
+        assert!(!process_matches(pid, start_tick));
     }
 
     #[test]
