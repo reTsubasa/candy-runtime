@@ -11,6 +11,7 @@ luci_version=$(sed -n 's/^PKG_VERSION:=//p' "$luci_manifest")
 client_revision=$(sed -n 's/^PKG_RELEASE:=//p' "$client_manifest")
 luci_revision=$(sed -n 's/^PKG_RELEASE:=//p' "$luci_manifest")
 workflow_revision=$(sed -n 's/^  CANDY_RELEASE_REVISION: "\([0-9][0-9]*\)"$/\1/p' "$release_workflow")
+workflow_concurrency=$(sed -n 's/^  group: release-openwrt-client-\(.*\)$/\1/p' "$release_workflow")
 
 case "$version" in
   *[!0-9.]*|.*|*.|*..*)
@@ -35,6 +36,20 @@ case "$client_revision:$luci_revision" in
 esac
 [ "$client_revision" = "$luci_revision" ] && [ "$client_revision" = "$workflow_revision" ] || {
   printf '%s\n' "revision mismatch: client=$client_revision luci=$luci_revision workflow=$workflow_revision" >&2
+  exit 1
+}
+[ "$workflow_concurrency" = "$version-r$client_revision" ] || {
+  printf '%s\n' "release concurrency mismatch: group=$workflow_concurrency expected=$version-r$client_revision" >&2
+  exit 1
+}
+
+release_notes="$root/docs/release-notes-r$client_revision.md"
+[ -f "$release_notes" ] || {
+  printf '%s\n' "missing release notes for r$client_revision: $release_notes" >&2
+  exit 1
+}
+[ "$(sed -n '1p' "$release_notes")" = "# Candy Runtime $version-r$client_revision" ] || {
+  printf '%s\n' "release notes heading does not match Runtime $version-r$client_revision" >&2
   exit 1
 }
 
