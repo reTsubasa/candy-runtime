@@ -3,7 +3,8 @@ use anyhow::{ensure, Context, Result};
 use nix::libc;
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
+    fs::{self, File, OpenOptions},
+    io::Write,
     net::SocketAddr,
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
@@ -33,6 +34,84 @@ pub struct ProxyActivationSpec {
     pub profile_digest: String,
     pub target_allowlist: Vec<String>,
     pub forwards: Vec<ProxyForward>,
+}
+
+/// Durable local evidence for one proxy Grant activation. This is deliberately
+/// not part of RuntimeConfiguration: Cloud does not currently deliver proxy
+/// listener or target authorization fields, so callers must provide this
+/// complete authenticated spec before staging a proxy generation.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyActivationLease {
+    pub schema_version: u16,
+    pub generation: u64,
+    pub grant_id: uuid::Uuid,
+    pub refresh_after_unix: u64,
+    pub expires_at_unix: u64,
+    pub state: String,
+}
+
+impl ProxyActivationLease {
+    fn from_report(generation: u64, report: &super::VerifiedProxyGrantReport) -> Self {
+        Self {
+            schema_version: 1,
+            generation,
+            grant_id: report.grant_id,
+            refresh_after_unix: report.refresh_after_unix,
+            expires_at_unix: report.expires_at_unix,
+            state: "staged".into(),
+        }
+    }
+
+    fn validate(&self, generation: u64) -> Result<()> {
+        ensure!(
+            self.schema_version == 1
+                && generation != 0
+                && self.generation == generation
+                && !self.grant_id.is_nil()
+                && self.refresh_after_unix > 0
+                && self.refresh_after_unix < self.expires_at_unix
+                && matches!(self.state.as_str(), "staged" | "withdrawn"),
+            "proxy activation lease is invalid"
+        );
+        Ok(())
+    }
+}
+
+/// Reconcile a staged proxy generation without starting a process. Expired or
+/// malformed state is withdrawn fail-closed; a generation is ready only when
+/// its lease and Core readiness marker are both present and valid.
+pub fn reconcile_lease(state: &Path, generation: u64, now_unix: u64) -> Result<bool> {
+    ensure!(
+        generation != 0,
+        "proxy activation generation must be nonzero"
+    );
+    let directory = state.join(format!("generation-{generation}"));
+    let lease_path = directory.join("lease-v1.json");
+    let readiness = directory.join("readiness.json");
+    let bytes = match fs::read(&lease_path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error.into()),
+    };
+    let mut lease: ProxyActivationLease = match serde_json::from_slice(&bytes) {
+        Ok(lease) => lease,
+        Err(error) => {
+            let _ = fs::remove_file(&readiness);
+            return Err(error).context("parse proxy activation lease");
+        }
+    };
+    if let Err(error) = lease.validate(generation) {
+        let _ = fs::remove_file(&readiness);
+        return Err(error);
+    }
+    if lease.state == "withdrawn" || now_unix >= lease.expires_at_unix {
+        lease.state = "withdrawn".into();
+        atomic_private_json(&lease_path, &lease)?;
+        let _ = fs::remove_file(readiness);
+        return Ok(false);
+    }
+    Ok(readiness.is_file())
 }
 pub struct PreparedProxyActivation {
     child: Child,
@@ -68,6 +147,9 @@ impl PreparedProxyActivation {
         let key_path = generation.join("device.key");
         let config_path = generation.join("client.toml");
         let readiness = generation.join("readiness.json");
+        let lease_path = generation.join("lease-v1.json");
+        let lease = ProxyActivationLease::from_report(spec.generation, &report);
+        atomic_private_json(&lease_path, &lease)?;
         write_private(&grant_path, &fs::read(grant)?)?;
         write_private(&key_path, device_signing_seed)?;
         write_private(
@@ -86,12 +168,19 @@ impl PreparedProxyActivation {
         let pid = child.id();
         let expires = report.expires_at_unix;
         let watched = readiness.clone();
+        let watched_lease = lease_path.clone();
         let stop = thread::spawn(move || {
             while unix_now() < expires {
                 thread::sleep(Duration::from_millis(100));
             }
             unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
             let _ = fs::remove_file(watched);
+            if let Ok(bytes) = fs::read(&watched_lease) {
+                if let Ok(mut lease) = serde_json::from_slice::<ProxyActivationLease>(&bytes) {
+                    lease.state = "withdrawn".into();
+                    let _ = atomic_private_json(&watched_lease, &lease);
+                }
+            }
         });
         Ok(Self {
             child,
@@ -117,6 +206,28 @@ impl Drop for PreparedProxyActivation {
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.readiness);
     }
+}
+
+fn atomic_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    let parent = path
+        .parent()
+        .context("proxy activation lease has no parent")?;
+    fs::create_dir_all(parent)?;
+    let temporary = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true).mode(0o600);
+        let mut file = options.open(&temporary)?;
+        file.write_all(&serde_json::to_vec(value)?)?;
+        file.sync_all()?;
+        fs::rename(&temporary, path)?;
+        File::open(parent)?.sync_all()?;
+        Ok::<_, anyhow::Error>(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    result
 }
 fn validate_spec(spec: &ProxyActivationSpec) -> Result<()> {
     ensure!(
@@ -209,5 +320,44 @@ mod tests {
             forwards: vec![],
         };
         assert!(validate_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn expired_lease_withdraws_readiness_and_persists_withdrawn_state() {
+        let directory = tempfile::tempdir().unwrap();
+        let generation = directory.path().join("generation-7");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(generation.join("readiness.json"), b"ready\n").unwrap();
+        let lease = ProxyActivationLease {
+            schema_version: 1,
+            generation: 7,
+            grant_id: Uuid::from_bytes([9; 16]),
+            refresh_after_unix: 10,
+            expires_at_unix: 20,
+            state: "staged".into(),
+        };
+        atomic_private_json(&generation.join("lease-v1.json"), &lease).unwrap();
+
+        assert!(!reconcile_lease(directory.path(), 7, 20).unwrap());
+        assert!(!generation.join("readiness.json").exists());
+        let withdrawn: ProxyActivationLease =
+            serde_json::from_slice(&fs::read(generation.join("lease-v1.json")).unwrap()).unwrap();
+        assert_eq!(withdrawn.state, "withdrawn");
+    }
+
+    #[test]
+    fn malformed_lease_fails_closed_without_readiness() {
+        let directory = tempfile::tempdir().unwrap();
+        let generation = directory.path().join("generation-8");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(
+            generation.join("lease-v1.json"),
+            br#"{"schema_version":1,"generation":8,"state":"staged"}"#,
+        )
+        .unwrap();
+        fs::write(generation.join("readiness.json"), b"ready\n").unwrap();
+
+        assert!(reconcile_lease(directory.path(), 8, 1).is_err());
+        assert!(!generation.join("readiness.json").exists());
     }
 }

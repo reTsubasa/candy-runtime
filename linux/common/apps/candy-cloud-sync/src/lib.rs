@@ -32,8 +32,8 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 mod command_probe;
 mod grant;
-pub mod proxy_grant;
 mod invocation;
+pub mod proxy_grant;
 pub use invocation::SyncControl;
 use invocation::{checkpoint, SyncClient};
 mod transport_identity;
@@ -5380,14 +5380,12 @@ fn validate_cached_cloud_endpoints(
 
 fn resolve_cloud_endpoints(state_dir: &Path, cloud: &Url) -> Result<Vec<SocketAddr>> {
     resolve_cloud_endpoints_with(state_dir, cloud, |host, port| {
-        (host, port)
-            .to_socket_addrs()
-            .map(|resolved| {
-                resolved
-                    .filter(usable_cloud_endpoint)
-                    .take(MAX_CLOUD_ENDPOINTS + 1)
-                    .collect()
-            })
+        (host, port).to_socket_addrs().map(|resolved| {
+            resolved
+                .filter(usable_cloud_endpoint)
+                .take(MAX_CLOUD_ENDPOINTS + 1)
+                .collect()
+        })
     })
 }
 
