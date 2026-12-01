@@ -782,6 +782,15 @@ EOF
   export LAUNCH_RECEIPT=$runtime_dir/carrier-launch.receipt
   cat > "$CANDY_CLIENT_BIN" <<'EOF'
 #!/bin/sh
+case " $* " in
+  *' --check-config '*)
+    case "${PLATFORM_PROBE_MODE:-supported}" in
+      legacy) printf '%s\n' 'TCP client does not support QUIC telemetry, reload, or transport flags' >&2; exit 1 ;;
+      invalid) printf '%s\n' 'invalid certificate pin' >&2; exit 1 ;;
+      *) exit 0 ;;
+    esac
+    ;;
+esac
 printf '%s\n' "${CANDY_PASSIVE_STATUS_FILE-unset}" "$CANDY_READY_FILE" "$@" > "$LAUNCH_RECEIPT"
 EOF
   chmod 0755 "$CANDY_CLIENT_BIN"
@@ -799,9 +808,19 @@ EOF
   for carrier in tcp auto; do
     printf '{"nodes":[{"carrier":"%s"}]}\n' "$carrier" > "$RUNTIME_CONFIG"
     run_client
-    printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json |
+    printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json --platform openwrt |
       cmp -s - "$LAUNCH_RECEIPT" || fail "$carrier launch used QUIC-only flags or lost readiness"
   done
+  PLATFORM_PROBE_MODE=legacy
+  export PLATFORM_PROBE_MODE
+  run_client
+  printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json |
+    cmp -s - "$LAUNCH_RECEIPT" || fail "legacy Core stream launch did not retain compatible flags"
+  PLATFORM_PROBE_MODE=invalid
+  rm -f "$LAUNCH_RECEIPT"
+  if run_client; then fail "invalid stream platform candidate started Core"; fi
+  test ! -e "$LAUNCH_RECEIPT" || fail "invalid stream candidate executed data plane"
+  unset PLATFORM_PROBE_MODE
   printf '%s\n' '{"nodes":[{"name":"h2","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$RUNTIME_CONFIG"
   printf '%s\n' 7 > "$CANDY_GENERATION_FILE"
   run_client
@@ -819,7 +838,7 @@ EOF
     '{"name":"native","carrier":"tcp"}' \
     ']}' > "$RUNTIME_CONFIG"
   run_client
-  printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json |
+  printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json --platform openwrt |
     cmp -s - "$LAUNCH_RECEIPT" || fail "mixed H2/native TCP launch used the managed H2 path"
   printf '%s\n' '{"nodes":[{}]}' > "$RUNTIME_CONFIG"
   run_client

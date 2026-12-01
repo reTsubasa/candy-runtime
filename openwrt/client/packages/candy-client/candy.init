@@ -746,8 +746,17 @@ runtime_control_socket_available() {
 	[ -S "$CANDY_CONTROL_SOCKET" ]
 }
 
+runtime_stream_platform_supported() {
+	local output
+	output=$(unset CANDY_PASSIVE_STATUS_FILE; "$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json --platform openwrt --check-config 2>&1) && return 0
+	case "$output" in
+		*"TCP client does not support QUIC telemetry, reload, or transport flags"*) return 1 ;;
+		*) printf '%s\n' "$output" | log_command_output; return 2 ;;
+	esac
+}
+
 run_client() {
-	local congestion candy_bbr_preset child rc stream_carrier=0 h2_only=0 stopping=0
+	local congestion candy_bbr_preset child rc stream_carrier=0 h2_only=0 stopping=0 platform_status=0
 	if ! ensure_no_existing_candy_client_before_start; then
 		log_msg "run_client skipped; listeners still owned by stale candy-client"
 		exit 1
@@ -764,6 +773,13 @@ run_client() {
 	if [ "$h2_only" -eq 1 ]; then
 		set -- "$@" --platform openwrt \
 			--passive-status-path "$CANDY_PASSIVE_STATUS_FILE" --control-socket-path "$CANDY_CONTROL_SOCKET"
+	elif [ "$stream_carrier" -eq 1 ]; then
+		runtime_stream_platform_supported || platform_status=$?
+		case "$platform_status" in
+			0) set -- "$@" --platform openwrt ;;
+			1) log_msg "active Core uses legacy stream transport defaults" ;;
+			*) log_error "stream platform validation failed"; return 1 ;;
+		esac
 	elif [ "$stream_carrier" -eq 0 ]; then
 		config_load candy
 		config_get congestion client congestion candy-bbr
