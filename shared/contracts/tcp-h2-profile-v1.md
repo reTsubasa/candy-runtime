@@ -27,6 +27,11 @@ marks, and socket protection remain effective. TLS identity, profile, proof,
 and authorization failures must never trigger native substitution or PSK
 substitution for Cloud Grant authentication.
 
+Capabilities are implementation evidence and are not part of the frozen digest.
+Core's signed bundle profile advertises PSK and scoped `cloud_grant_v1` for its
+byte-stream process path. Meta advertises PSK only; it must not claim CloudGrant
+support even though the profile ID and digest match.
+
 The staged Meta implementation opens a separate connection per target. Challenge
 and target proof use the same verified connection and exporter. Target proof
 binds profile digest, request path, session ID, and canonical target. It neither
@@ -78,13 +83,14 @@ UDP/QUIC path and must not advertise H2 capability.
 
 | Boundary | Required production change |
 | --- | --- |
-| Core multinode client | Staged PSK metadata, H2 selection, authenticated publication, ordinary TCP and DNS-over-TCP routing, GOAWAY recovery and mixed native UDP routing are implemented; 6/6 real `h2_managed::tests` pass. WAN, transparent routing, passive H2 status and reload acceptance remain required. |
+| Core multinode client | Staged PSK metadata, H2 selection, authenticated publication, ordinary TCP and DNS-over-TCP routing, GOAWAY recovery and mixed native UDP routing are implemented. Authenticated passive status reports `transport = "h2"` with QUIC-only fields as null, and H2-to-H2 reload preconnects the candidate before activation and drains old flows. The seven real `h2_managed::tests` pass; WAN and transparent routing remain required. |
 | Core ordinary server | Select H2 through authenticated deployment capability metadata, with existing target authorization and Runtime session ownership. |
+| Runtime scheduling | H2-only startup enables passive status and the control socket, while H2-to-H2 uses managed reload. Native TCP, auto, mixed pools and transport transitions retain controlled process replacement. Live OpenWrt device acceptance remains required. |
 | Runtime Cloud discovery | Keep SD-WAN candidates on the existing native UDP/QUIC path. `render_transport_config` has no `carrier` field and Core defaults UDP; H2 cannot be inferred from the transport preset or endpoint. |
 | Runtime Cloud Grant | Core supports H2 CloudGrant on a byte-stream process path, but Runtime still needs independent byte-stream configuration plus authorization/permission mapping before any Cloud activation. |
 | UDP over H2 | Specify datagram framing, destination/session isolation, cancellation, DNS behavior and ownership before advertising UDP support. |
 | Auto selection | Compare only authenticated, capability-compatible candidates; retain failure classification and existing sessions when selecting new connections. |
-| Signed release | Bind supported profile implementations and capabilities into manifest/core-info verification and rollback compatibility. |
+| Signed release | Schema-1 Core bundles and `core-info` carry internal profile metadata, and the OpenWrt manager preserves unknown entries across install, activation and rollback. A signed release must still bind supported implementations and capabilities to activation and rollback compatibility. |
 
 Runtime's current `candy-cloud-sync::render_transport_config` emits
 `auth_profile = cloud_grant_v1`, a pinned server identity and signed transport
@@ -96,16 +102,22 @@ infer or authorize an H2 profile switch from a Cloud SD-WAN candidate.
 
 ## Required acceptance
 
-The staged Core managed routing run reports 6/6 real `h2_managed::tests` passed,
+The staged Core managed routing run reports 7/7 real `h2_managed::tests` passed,
 including an ordinary JSON node through the multinode listener, exact TCP
 half-close, DNS framing and route selection, publication ownership, node
-withdrawal after server loss, GOAWAY recovery and mixed native UDP routing.
-WAN, transparent routing, passive H2 status and reload acceptance remain
-unverified, as does production release readiness.
+withdrawal after server loss, GOAWAY recovery, mixed native UDP routing,
+authenticated passive H2 status and a dual-endpoint managed reload that drains
+the old connection. WAN and transparent routing remain unverified, as does
+production release readiness.
 
-The OpenWrt init test must cover the exact frozen pair, wrong digest, one-sided
+The OpenWrt init test covers the exact frozen pair, wrong digest, one-sided
 metadata, non-TCP carrier and port-hopping rejection while preserving unset
-UDP/auto nodes. This validates configuration gating only, not a live H2 route.
+UDP/auto nodes. It also verifies H2-only passive/control flags, stale
+generation removal for a fresh process, ACK hash and active-file validation,
+H2-to-H2 managed reload and native or mixed-pool restart preservation. The Core
+manager test preserves unknown schema-1 internal profile metadata across
+install, activation and rollback. These validate configuration and
+orchestration, not a live H2 route.
 
 Real Meta outbound tests must traverse `NewCandy` and `DialContext`, rather than
 only the standalone H2 transport helper. Verify exact concurrent payloads and

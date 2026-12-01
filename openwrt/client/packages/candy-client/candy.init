@@ -722,8 +722,32 @@ runtime_uses_stream_carrier() {
 	jsonfilter -i "$1" -e '@.nodes[*].carrier' 2>/dev/null | grep -Eq '^(tcp|auto)$'
 }
 
+runtime_h2_only() {
+	local file="$1" nodes profiles carriers
+	[ -f "$file" ] || return 1
+	nodes=$(jsonfilter -i "$file" -e '@.nodes[*].name' 2>/dev/null |
+		awk 'NF { count++ } END { print count + 0 }')
+	profiles=$(jsonfilter -i "$file" -e '@.nodes[*]["internal-profile"]' 2>/dev/null |
+		awk '$0 == "tcp-h2-v1" { count++ } END { print count + 0 }')
+	carriers=$(jsonfilter -i "$file" -e '@.nodes[*].carrier' 2>/dev/null |
+		awk '$0 == "tcp" { count++ } END { print count + 0 }')
+	[ "$nodes" -gt 0 ] && [ "$profiles" -eq "$nodes" ] && [ "$carriers" -eq "$nodes" ]
+}
+
+runtime_reload_requires_stream_restart() {
+	local active="$1" candidate="$2"
+	if runtime_h2_only "$active" && runtime_h2_only "$candidate"; then
+		return 1
+	fi
+	runtime_uses_stream_carrier "$active" || runtime_uses_stream_carrier "$candidate"
+}
+
+runtime_control_socket_available() {
+	[ -S "$CANDY_CONTROL_SOCKET" ]
+}
+
 run_client() {
-	local congestion candy_bbr_preset child rc stream_carrier=0 stopping=0
+	local congestion candy_bbr_preset child rc stream_carrier=0 h2_only=0 stopping=0
 	if ! ensure_no_existing_candy_client_before_start; then
 		log_msg "run_client skipped; listeners still owned by stale candy-client"
 		exit 1
@@ -733,7 +757,14 @@ run_client() {
 	set -- "$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json
 	if runtime_uses_stream_carrier "$RUNTIME_CONFIG"; then
 		stream_carrier=1
-	else
+	fi
+	if runtime_h2_only "$RUNTIME_CONFIG"; then
+		h2_only=1
+	fi
+	if [ "$h2_only" -eq 1 ]; then
+		set -- "$@" --platform openwrt \
+			--passive-status-path "$CANDY_PASSIVE_STATUS_FILE" --control-socket-path "$CANDY_CONTROL_SOCKET"
+	elif [ "$stream_carrier" -eq 0 ]; then
 		config_load candy
 		config_get congestion client congestion candy-bbr
 		case "$congestion" in
@@ -751,7 +782,7 @@ run_client() {
 	# can leave the device in a half-running state. TERM/INT are normal stop
 	# paths and must not trigger fail-open a second time.
 	trap 'stopping=1; [ -z "${child:-}" ] || stop_supervised_child "$child" "$CANDY_SERVICE_WAIT_SECONDS"' TERM INT
-	if [ "$stream_carrier" -eq 1 ]; then
+	if [ "$stream_carrier" -eq 1 ] && [ "$h2_only" -eq 0 ]; then
 		(unset CANDY_PASSIVE_STATUS_FILE; exec "$@") &
 	else
 		"$@" &
@@ -3777,7 +3808,7 @@ validate_runtime_config() {
 		return 1
 	fi
 	output=$(
-		if runtime_uses_stream_carrier "$RUNTIME_CONFIG"; then
+		if runtime_uses_stream_carrier "$RUNTIME_CONFIG" && ! runtime_h2_only "$RUNTIME_CONFIG"; then
 			unset CANDY_PASSIVE_STATUS_FILE
 		fi
 		"$CANDY_CLIENT_BIN" --config "$RUNTIME_CONFIG" --format candy-json --check-config 2>&1
@@ -4794,7 +4825,7 @@ extract_runtime_reload_ack() {
 }
 
 reload_runtime_locked() {
-	local candidate_sha expected_generation applied_generation output ack_json rc ok mode error_code carrier_candidate carrier_status=0
+	local candidate_sha expected_generation applied_generation ack_sha output ack_json rc ok mode error_code carrier_candidate carrier_status=0
 	if ! candy_process_running; then
 		log_msg "runtime reload unavailable: Candy is not running"
 		return 1
@@ -4810,7 +4841,9 @@ reload_runtime_locked() {
 		rm -f "$RUNTIME_NEXT_CONFIG"
 		return 1
 	fi
-	if runtime_uses_stream_carrier "$RUNTIME_CONFIG" || runtime_uses_stream_carrier "$RUNTIME_NEXT_CONFIG"; then
+	# Native TCP/auto and mixed pools use controlled process replacement. Only
+	# an H2-only-to-H2-only transition has an authenticated managed reload path.
+	if runtime_reload_requires_stream_restart "$RUNTIME_CONFIG" "$RUNTIME_NEXT_CONFIG"; then
 		carrier_candidate="$CANDY_SERVICE_LOCK_DIR/carrier.candidate"
 		if ! (umask 077; cp "$RUNTIME_NEXT_CONFIG" "$carrier_candidate") || ! validate_runtime_candidate "$carrier_candidate"; then
 			log_msg "runtime reload candidate validation failed"
@@ -4827,7 +4860,7 @@ reload_runtime_locked() {
 		rm -f "$RUNTIME_NEXT_CONFIG"
 		return 1
 	fi
-	if [ ! -S "$CANDY_CONTROL_SOCKET" ]; then
+	if ! runtime_control_socket_available; then
 		log_msg "runtime reload unavailable: Candy control socket is not active"
 		rm -f "$RUNTIME_NEXT_CONFIG"
 		return 1
@@ -4867,7 +4900,13 @@ reload_runtime_locked() {
 	mode=$(printf '%s' "$ack_json" | jsonfilter -e '@.mode' 2>/dev/null || true)
 	error_code=$(printf '%s' "$ack_json" | jsonfilter -e '@.error_code' 2>/dev/null || true)
 	applied_generation=$(printf '%s' "$ack_json" | jsonfilter -e '@.generation' 2>/dev/null || true)
+	ack_sha=$(printf '%s' "$ack_json" | jsonfilter -e '@.config_sha256' 2>/dev/null || true)
 	if [ "$ok" = true ] || [ "$ok" = 1 ]; then
+		if [ "$ack_sha" != "$candidate_sha" ]; then
+			log_error "runtime reload protocol error: ACK config SHA-256 mismatch; entering fail-open"
+			fail_open_locked runtime_reload_ack_sha_mismatch reload || true
+			return 1
+		fi
 		if ! verify_promoted_runtime_candidate "$candidate_sha"; then
 			log_error "runtime was ACKed but candidate promotion verification failed; entering fail-open"
 			fail_open_locked runtime_reload_promotion_failed reload || true

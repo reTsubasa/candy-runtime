@@ -398,6 +398,40 @@ assert.equal(context.candyDiagnosticsMappedText(context.candyDiagnosticsLabels.c
 	"unknown future congestion phases must remain visible");
 assert.match(rows[1].children[5].textContent, /CUBIC/, "passive diagnostics must show the effective CUBIC controller");
 assert.equal(rows[1].children[0].children[0].textContent, "sg");
+const h2Response = response(1900000000000);
+const h2Node = Object.assign({}, h2Response.candy_nodes[0], {
+	id: "h2",
+	name: "h2",
+	rx_bps: null,
+	tx_bps: null,
+	passive: {
+		transport: "h2",
+		local: {
+			smoothed_rtt_micros: null, rtt_variance_micros: null,
+			goodput_bps: null, lost_packets: null,
+			cwnd_bytes: null, bytes_in_flight: null,
+			pacing_rate_bps: null, bandwidth_estimate_bps: null,
+			congestion_mode: null, recovery_state: null, path_mtu: null
+		},
+		peer: null,
+		applied_transport: null
+	}
+});
+h2Response.candy_nodes = [h2Node];
+h2Response.nodes = [h2Node];
+context.candyDiagnosticsRender(h2Response);
+const h2Rows = elements.get("candy-diagnostics-nodes").children;
+assert.equal(h2Rows.length, 1, "H2 status must render exactly one node row");
+const h2Row = h2Rows[0];
+assert.match(h2Row.children[2].textContent, /test/, "missing H2 RTT must render as not reported");
+assert.match(h2Row.children[3].textContent, /test/, "missing H2 packet loss must render as not reported");
+assert.match(h2Row.children[4].textContent, /test/, "missing H2 goodput must render as not reported");
+assert.doesNotMatch(h2Row.children[4].textContent, /\b0(?:\.0)? (?:bps|Kbps|Mbps)\b/,
+	"missing H2 throughput must never be rendered as zero");
+assert.match(h2Row.children[5].textContent, /-/, "missing H2 transport metrics must render as unavailable");
+assert.doesNotMatch(h2Row.children[5].textContent, /\b0(?:\.0)? (?:bps|B|KiB|MiB)\b/,
+	"missing H2 pacing, window, and in-flight metrics must never be rendered as zero");
+context.candyDiagnosticsRender(response(1950000000000));
 const featureCards = elements.get("candy-diagnostics-feature-cards").children;
 assert.equal(featureCards.length, 2, "diagnostics must render one feature card per node");
 assert.doesNotMatch(elements.get("candy-diagnostics-nodes").textContent, /SD-WAN|remote egress/, "SD-WAN sites and egresses must not appear in Candy node telemetry");

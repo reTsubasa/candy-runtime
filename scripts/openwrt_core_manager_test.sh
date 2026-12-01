@@ -130,7 +130,7 @@ EOF
 chmod +x "$bin/candy-service"
 
 make_bundle() {
-	local version="$1" api="$2" bundle="$3" flavor="${4:-base}" stage executable_sha
+	local version="$1" api="$2" bundle="$3" flavor="${4:-base}" profiles="${5:-[]}" stage executable_sha
 	stage="$tmp/stage-$version-$flavor"
 	rm -rf "$stage"
 	mkdir -p "$stage"
@@ -139,14 +139,14 @@ make_bundle() {
 # $flavor
 case "\${1:-}" in
 	runtime-api-version) printf '%s\n' 1 ;;
-	core-info) printf '%s\n' '{"schema_version":1,"process_api_version":1,"core_api_version":$api,"core_version":"$version","target_os":"linux","target_arch":"${TEST_PROCESS_ARCH:-$TEST_CORE_ARCH}","protocol_version":{"major":0,"minor":3},"features":[]}' ;;
+	core-info) printf '%s\n' '{"schema_version":1,"process_api_version":1,"core_api_version":$api,"core_version":"$version","target_os":"linux","target_arch":"${TEST_PROCESS_ARCH:-$TEST_CORE_ARCH}","protocol_version":{"major":0,"minor":3},"features":[],"internal_appearance_profiles":$profiles}' ;;
 	*) exit 64 ;;
 esac
 EOF
 	chmod 0755 "$stage/candy-core"
 	executable_sha=$(sha256sum "$stage/candy-core" | awk '{ print $1 }')
 	cat > "$stage/manifest.json" <<EOF
-{"schema_version":1,"process_api_version":1,"core":{"schema_version":1,"core_api_version":$api,"core_version":"$version","target_os":"linux","target_arch":"$TEST_CORE_ARCH","protocol_version":{"major":0,"minor":3},"features":[]},"artifact":{"target":"armv7-unknown-linux-musleabihf","target_os":"linux","target_arch":"$TEST_CORE_ARCH","libc":"musl","executable":"candy-core","executable_sha256":"$executable_sha"}}
+{"schema_version":1,"process_api_version":1,"core":{"schema_version":1,"core_api_version":$api,"core_version":"$version","target_os":"linux","target_arch":"$TEST_CORE_ARCH","protocol_version":{"major":0,"minor":3},"features":[],"internal_appearance_profiles":$profiles},"artifact":{"target":"armv7-unknown-linux-musleabihf","target_os":"linux","target_arch":"$TEST_CORE_ARCH","libc":"musl","executable":"candy-core","executable_sha256":"$executable_sha"}}
 EOF
 	printf '%s\n' trusted-test-signature > "$stage/manifest.sig"
 	# A protected signer can create a correct bundle under umask 077. Runtime
@@ -485,6 +485,38 @@ printf '%s' "$installed_section" | grep -q '"version":"0.4.4"'
 printf '%s' "$installed_section" | grep -q '"version":"0.4.5"'
 
 [ "$(wc -l < "$FAKE_SERVICE_LOG")" -ge 3 ]
+
+# Core bundle schema 1 carries implementation profile metadata inside the
+# signed manifest and core-info response. The manager must preserve unknown
+# future entries while validating only the stable process boundary.
+profiles_v1='[{"id":"tcp-h2-v1","version":1,"carrier":"tcp","alpn":"h2","digest":"8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66","capabilities":{"authentication":["psk","cloud_grant_v1"],"carriers":["tcp"],"protocols":["h2"],"udp_over_h2":false}},{"id":"future-internal-v9","version":9,"carrier":"tcp","alpn":"h2","digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","capabilities":{"authentication":["psk"],"carriers":["tcp"],"protocols":["h2"],"udp_over_h2":false}}]'
+make_bundle 0.6.0 1 "$tmp/core-0.6.0-profiles.tar.gz" profiles "$profiles_v1"
+sha_060=$(sha256sum "$tmp/core-0.6.0-profiles.tar.gz" | awk '{ print $1 }')
+"$manager" install 0.6.0 "file://$tmp/core-0.6.0-profiles.tar.gz" "$sha_060" >/dev/null
+grep -Fq '"future-internal-v9"' "$cores/0.6.0/manifest.json" ||
+	{ echo "Core manager rewrote unknown internal profile metadata" >&2; exit 1; }
+cmp -s "$tmp/stage-0.6.0-profiles/manifest.json" "$cores/0.6.0/manifest.json" ||
+	{ echo "Installed Core manifest differs from the signed manifest" >&2; exit 1; }
+"$cores/0.6.0/candy-core" core-info | grep -Fq '"future-internal-v9"' ||
+	{ echo "Core info probe lost unknown internal profile metadata" >&2; exit 1; }
+"$manager" activate 0.6.0 >/dev/null
+[ "$(readlink "$cores/current")" = 0.6.0 ]
+"$manager" status | grep -Fq '"future-internal-v9"' ||
+	{ echo "Active Core status lost internal profile metadata" >&2; exit 1; }
+
+profiles_v2=$(printf '%s\n' "$profiles_v1" | sed 's/future-internal-v9/future-internal-v10/')
+make_bundle 0.6.1 1 "$tmp/core-0.6.1-profiles.tar.gz" profiles "$profiles_v2"
+sha_061=$(sha256sum "$tmp/core-0.6.1-profiles.tar.gz" | awk '{ print $1 }')
+"$manager" install 0.6.1 "file://$tmp/core-0.6.1-profiles.tar.gz" "$sha_061" >/dev/null
+"$manager" activate 0.6.1 >/dev/null
+[ "$(readlink "$cores/previous")" = 0.6.0 ]
+"$manager" rollback >/dev/null
+[ "$(readlink "$cores/current")" = 0.6.0 ]
+[ "$(readlink "$cores/previous")" = 0.6.1 ]
+grep -Fq '"future-internal-v9"' "$cores/0.6.0/manifest.json"
+grep -Fq '"future-internal-v10"' "$cores/0.6.1/manifest.json"
+"$manager" remove 0.6.0 >/dev/null
+"$manager" remove 0.6.1 >/dev/null
 
 launcher_core="$tmp/launcher-core"
 launcher_log="$tmp/launcher.log"

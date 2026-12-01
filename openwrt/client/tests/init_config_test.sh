@@ -788,19 +788,133 @@ EOF
   ensure_no_existing_candy_client_before_start() { return 0; }
   clear_passive_status() { :; }
   run_detached_direct_command() { :; }
-  jsonfilter() { sed -n 's/.*"carrier":"\([^"]*\)".*/\1/p' "$2"; }
+  jsonfilter() {
+    case "$4" in
+      '@.nodes[*].name') sed -n 's/.*"name":"\([^"]*\)".*/\1/p' "$2" ;;
+      '@.nodes[*].carrier') sed -n 's/.*"carrier":"\([^"]*\)".*/\1/p' "$2" ;;
+      '@.nodes[*]["internal-profile"]') sed -n 's/.*"internal-profile":"\([^"]*\)".*/\1/p' "$2" ;;
+      *) return 1 ;;
+    esac
+  }
   for carrier in tcp auto; do
     printf '{"nodes":[{"carrier":"%s"}]}\n' "$carrier" > "$RUNTIME_CONFIG"
     run_client
     printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json |
       cmp -s - "$LAUNCH_RECEIPT" || fail "$carrier launch used QUIC-only flags or lost readiness"
   done
+  printf '%s\n' '{"nodes":[{"name":"h2","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$RUNTIME_CONFIG"
+  printf '%s\n' 7 > "$CANDY_GENERATION_FILE"
+  run_client
+  [ "$(head -n 1 "$LAUNCH_RECEIPT")" = "$CANDY_PASSIVE_STATUS_FILE" ] || fail "H2 launch lost passive health status"
+  test ! -e "$CANDY_GENERATION_FILE" || fail "H2 launch retained a previous process generation"
+  for flag in --platform --passive-status-path --control-socket-path; do
+    grep -Fxq -- "$flag" "$LAUNCH_RECEIPT" || fail "H2 launch lost $flag"
+  done
+  for flag in --congestion --candy-bbr-preset; do
+    ! grep -Fxq -- "$flag" "$LAUNCH_RECEIPT" || fail "H2 launch inherited QUIC flag $flag"
+  done
+  printf '%s\n' \
+    '{"nodes":[' \
+    '{"name":"h2","carrier":"tcp","internal-profile":"tcp-h2-v1"},' \
+    '{"name":"native","carrier":"tcp"}' \
+    ']}' > "$RUNTIME_CONFIG"
+  run_client
+  printf '%s\n' unset "$CANDY_READY_FILE" --config "$RUNTIME_CONFIG" --format candy-json |
+    cmp -s - "$LAUNCH_RECEIPT" || fail "mixed H2/native TCP launch used the managed H2 path"
   printf '%s\n' '{"nodes":[{}]}' > "$RUNTIME_CONFIG"
   run_client
   [ "$(head -n 1 "$LAUNCH_RECEIPT")" = "$CANDY_PASSIVE_STATUS_FILE" ] || fail "QUIC launch lost passive health status"
   for flag in --platform --congestion --candy-bbr-preset --passive-status-path --control-socket-path; do
     grep -Fxq -- "$flag" "$LAUNCH_RECEIPT" || fail "QUIC launch lost $flag"
   done
+)
+
+(
+  h2_dir=$runtime_dir/h2-reload
+  mkdir -p "$h2_dir" "$h2_dir/service.lock"
+  RUNTIME_CONFIG=$h2_dir/active.json
+  RUNTIME_NEXT_CONFIG=$h2_dir/next.json
+  CANDY_CONTROL_SOCKET=$h2_dir/control.sock
+  CANDY_GENERATION_FILE=$h2_dir/generation
+  CANDY_CLIENT_BIN=$h2_dir/candy-client
+  CANDY_SERVICE_LOCK_DIR=$h2_dir/service.lock
+  LOG_FILE=$h2_dir/candy.log
+  h2_candidate_source=$h2_dir/candidate-source.json
+  printf '%s\n' '{"nodes":[{"name":"h2-active","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$RUNTIME_CONFIG"
+  printf '%s\n' '{"nodes":[{"name":"h2-next","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$h2_candidate_source"
+  printf '%s\n' 7 > "$CANDY_GENERATION_FILE"
+  cat > "$CANDY_CLIENT_BIN" <<'EOF'
+#!/bin/sh
+[ "$1" = reload ] || exit 2
+shift
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --candidate) candidate=$2; shift 2 ;;
+    --active) active=$2; shift 2 ;;
+    *) shift ;;
+  esac
+done
+[ -n "${candidate:-}" ] && [ -n "${active:-}" ] || exit 2
+ack_sha=$(sha256sum "$candidate" | awk '{print $1}')
+[ -z "${CANDY_TEST_ACK_SHA:-}" ] || ack_sha=$CANDY_TEST_ACK_SHA
+mv "$candidate" "$active" || exit 1
+printf '{"ok":true,"generation":8,"config_sha256":"%s","mode":"node-reconcile","duration_ms":3,"error_code":null,"message":null}\n' "$ack_sha"
+EOF
+  chmod 0755 "$CANDY_CLIENT_BIN"
+  jsonfilter() {
+    file=
+    if [ "$1" = -i ]; then
+      file=$2
+      expression=$4
+    else
+      expression=$2
+    fi
+    if [ -n "$file" ]; then
+      case "$expression" in
+        '@.nodes[*].name') sed -n 's/.*"name":"\([^"]*\)".*/\1/p' "$file" ;;
+        '@.nodes[*].carrier') sed -n 's/.*"carrier":"\([^"]*\)".*/\1/p' "$file" ;;
+        '@.nodes[*]["internal-profile"]') sed -n 's/.*"internal-profile":"\([^"]*\)".*/\1/p' "$file" ;;
+        *) return 1 ;;
+      esac
+      return
+    fi
+    case "$expression" in
+      '@.ok') printf '%s\n' true ;;
+      '@.mode') printf '%s\n' node-reconcile ;;
+      '@.generation') printf '%s\n' 8 ;;
+      '@.config_sha256') sed -n 's/.*"config_sha256":"\([^"]*\)".*/\1/p' ;;
+      '@.error_code') return 0 ;;
+      *) return 1 ;;
+    esac
+  }
+  candy_process_running() { return 0; }
+  migrate_legacy_config() { :; }
+  migrate_candy_node_rule_targets() { :; }
+  migrate_reserved_dns_forward() { :; }
+  config_load() { return 0; }
+  generate_runtime_candidate() { cp "$h2_candidate_source" "$RUNTIME_NEXT_CONFIG"; }
+  validate_runtime_candidate() { return 0; }
+  runtime_control_socket_available() { return 0; }
+  apply_firewall() { return 0; }
+  apply_dns() { return 0; }
+  refresh_node_status_fast() { :; }
+  restart_stream_carrier_locked() { printf '%s\n' restart >> "$h2_dir/restarts"; }
+  restart_queued_locked() { printf '%s\n' restart-queued >> "$h2_dir/restarts"; }
+  fail_open_locked() { printf '%s\n' "$1" > "$h2_dir/fail-open"; }
+  reload_runtime_locked || fail "H2-to-H2 reload was rejected"
+  grep -Fq '"name":"h2-next"' "$RUNTIME_CONFIG" || fail "H2-to-H2 reload did not promote the managed candidate"
+  test ! -e "$h2_dir/restarts" || fail "H2-to-H2 reload restarted the stream carrier"
+  test "$(cat "$CANDY_GENERATION_FILE")" = 8
+  grep -Fq 'runtime configuration applied in node-reconcile mode' "$LOG_FILE" || fail "H2 managed reload ACK was not honored"
+  printf '%s\n' '{"nodes":[{"name":"h2-rejected","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$h2_candidate_source"
+  if CANDY_TEST_ACK_SHA=0000000000000000000000000000000000000000000000000000000000000000 reload_runtime_locked; then
+    fail "H2 reload accepted an ACK with the wrong candidate hash"
+  fi
+  grep -Fxq runtime_reload_ack_sha_mismatch "$h2_dir/fail-open" || fail "ACK hash mismatch did not enter fail-open"
+  test "$(cat "$CANDY_GENERATION_FILE")" = 8 || fail "ACK hash mismatch persisted an unverified generation"
+  printf '%s\n' '{"nodes":[{"name":"native-next","carrier":"tcp"}]}' > "$h2_candidate_source"
+  reload_runtime_locked || fail "H2-to-native reload did not complete its controlled transition"
+  printf '%s\n' restart | cmp -s - "$h2_dir/restarts" || fail "H2-to-native transition did not preserve the controlled restart path"
 )
 
 (
@@ -1450,7 +1564,10 @@ printf '%s\n' 'google.com' > "$DNS_SHARE_RULESETS_DIR/gfwlist.domains"
 cat > "$CANDY_CLIENT_BIN" <<'EOF'
 #!/bin/sh
 if [ "${CANDY_STALE_CLIENT:-0}" = 1 ]; then
-  sleep 30
+  trap 'kill "$sleeper" 2>/dev/null || true; exit 0' TERM INT
+  sleep 300 &
+  sleeper=$!
+  wait "$sleeper"
   exit 0
 fi
 case "$*" in
