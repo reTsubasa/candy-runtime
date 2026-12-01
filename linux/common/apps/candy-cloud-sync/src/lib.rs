@@ -32,6 +32,7 @@ use x509_parser::{extensions::GeneralName, parse_x509_certificate};
 
 mod command_probe;
 mod grant;
+pub mod proxy_grant;
 mod invocation;
 pub use invocation::SyncControl;
 use invocation::{checkpoint, SyncClient};

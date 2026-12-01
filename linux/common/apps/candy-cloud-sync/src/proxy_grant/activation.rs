@@ -1,0 +1,213 @@
+use super::{verify_proxy_grant_via_core, ProxyGrantSubject, ProxyGrantTrust};
+use anyhow::{ensure, Context, Result};
+use nix::libc;
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, OpenOptions},
+    net::SocketAddr,
+    os::unix::{fs::OpenOptionsExt, process::CommandExt},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    thread::{self, JoinHandle},
+    time::Duration,
+};
+
+pub const H2_PROFILE_DIGEST: &str =
+    "8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66";
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyForward {
+    pub local: SocketAddr,
+    pub target: String,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyActivationSpec {
+    pub schema_version: u16,
+    pub generation: u64,
+    pub subject: ProxyGrantSubject,
+    pub trust: ProxyGrantTrust,
+    pub server: SocketAddr,
+    pub server_name: String,
+    pub server_pin_sha256: String,
+    pub profile_digest: String,
+    pub target_allowlist: Vec<String>,
+    pub forwards: Vec<ProxyForward>,
+}
+pub struct PreparedProxyActivation {
+    child: Child,
+    readiness: PathBuf,
+    stop: Option<JoinHandle<()>>,
+}
+impl PreparedProxyActivation {
+    pub fn prepare(
+        core: &Path,
+        state: &Path,
+        spec: ProxyActivationSpec,
+        grant: &Path,
+        device_signing_seed: &[u8; 32],
+    ) -> Result<Self> {
+        validate_spec(&spec)?;
+        let report = verify_proxy_grant_via_core(
+            core,
+            grant,
+            &spec.trust,
+            &spec.subject,
+            &hex(device_signing_seed),
+        )?;
+        ensure!(
+            spec.forwards.iter().all(|forward| spec
+                .target_allowlist
+                .iter()
+                .any(|target| target == &forward.target)),
+            "proxy forward target is not in signed target allowlist"
+        );
+        let generation = state.join(format!("generation-{}", spec.generation));
+        fs::create_dir_all(&generation)?;
+        let grant_path = generation.join("grant.bin");
+        let key_path = generation.join("device.key");
+        let config_path = generation.join("client.toml");
+        let readiness = generation.join("readiness.json");
+        write_private(&grant_path, &fs::read(grant)?)?;
+        write_private(&key_path, device_signing_seed)?;
+        write_private(
+            &config_path,
+            render_client_config(&spec, &grant_path, &key_path)?.as_bytes(),
+        )?;
+        let child = Command::new(core)
+            .args(["client", "--config"])
+            .arg(&config_path)
+            .env("CANDY_READY_FILE", &readiness)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .spawn()
+            .context("start proxy H2 Core process")?;
+        let pid = child.id();
+        let expires = report.expires_at_unix;
+        let watched = readiness.clone();
+        let stop = thread::spawn(move || {
+            while unix_now() < expires {
+                thread::sleep(Duration::from_millis(100));
+            }
+            unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
+            let _ = fs::remove_file(watched);
+        });
+        Ok(Self {
+            child,
+            readiness,
+            stop: Some(stop),
+        })
+    }
+    pub fn readiness_path(&self) -> &Path {
+        &self.readiness
+    }
+    pub fn stop(mut self) -> Result<()> {
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
+        let _ = self.child.wait();
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.join();
+        }
+        Ok(())
+    }
+}
+impl Drop for PreparedProxyActivation {
+    fn drop(&mut self) {
+        unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
+        let _ = self.child.wait();
+        let _ = fs::remove_file(&self.readiness);
+    }
+}
+fn validate_spec(spec: &ProxyActivationSpec) -> Result<()> {
+    ensure!(
+        spec.schema_version == 1 && spec.generation != 0,
+        "proxy activation schema or generation is invalid"
+    );
+    ensure!(
+        spec.profile_digest == H2_PROFILE_DIGEST,
+        "proxy activation requires frozen tcp-h2-v1 digest"
+    );
+    ensure!(
+        !spec.server_name.is_empty() && spec.server_name.len() <= 253,
+        "proxy activation server_name invalid"
+    );
+    ensure!(
+        spec.server_pin_sha256.len() == 64
+            && spec
+                .server_pin_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()),
+        "proxy activation server pin invalid"
+    );
+    ensure!(
+        !spec.target_allowlist.is_empty() && !spec.forwards.is_empty(),
+        "proxy activation requires target allowlist and TCP forwards"
+    );
+    Ok(())
+}
+fn render_client_config(spec: &ProxyActivationSpec, grant: &Path, key: &Path) -> Result<String> {
+    let quote = |v: &str| serde_json::to_string(v).map_err(anyhow::Error::from);
+    let forwards = spec
+        .forwards
+        .iter()
+        .map(|f| {
+            format!(
+                "[[forwards]]\nnetwork=\"tcp\"\nlocal={}\ntarget={}\n",
+                quote(&f.local.to_string()).unwrap(),
+                quote(&f.target).unwrap()
+            )
+        })
+        .collect::<String>();
+    Ok(format!("server={}\nserver_name={}\nserver_pin={}\nkey_id={}\nsecret=\"\"\nauth_profile=\"cloud_grant_v1\"\n[cloud_auth]\ngrant_envelope_path={}\ndevice_signing_key_path={}\n[transport]\ncarrier=\"tcp\"\n[h2]\nprofile_digest=\"{}\"\n{}",quote(&spec.server.to_string())?,quote(&spec.server_name)?,quote(&format!("sha256:{}",spec.server_pin_sha256))?,quote(&spec.subject.device_key_id.to_string())?,quote(grant.to_str().context("grant path not UTF-8")?)?,quote(key.to_str().context("key path not UTF-8")?)?,H2_PROFILE_DIGEST,forwards))
+}
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().context("activation path has no parent")?;
+    fs::create_dir_all(parent)?;
+    let mut options = OpenOptions::new();
+    options.write(true).create(true).truncate(true).mode(0o600);
+    let mut file = options.open(path)?;
+    use std::io::Write;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    Ok(())
+}
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |value| value.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+    #[test]
+    fn target_allowlist_is_required() {
+        let spec = ProxyActivationSpec {
+            schema_version: 1,
+            generation: 1,
+            subject: ProxyGrantSubject {
+                tenant_id: Uuid::from_bytes([5; 16]),
+                device_id: Uuid::from_bytes([7; 16]),
+                device_key_id: Uuid::from_bytes([8; 16]),
+                node_pool_id: Uuid::from_bytes([9; 16]),
+            },
+            trust: ProxyGrantTrust {
+                key_id: "x".into(),
+                public_key: "cd".repeat(32),
+                issuer_id: Uuid::from_bytes([2; 16]),
+                environment_id: Uuid::from_bytes([3; 16]),
+            },
+            server: "192.0.2.1:443".parse().unwrap(),
+            server_name: "proxy.example".into(),
+            server_pin_sha256: "ab".repeat(32),
+            profile_digest: H2_PROFILE_DIGEST.into(),
+            target_allowlist: Vec::new(),
+            forwards: vec![],
+        };
+        assert!(validate_spec(&spec).is_err());
+    }
+}
