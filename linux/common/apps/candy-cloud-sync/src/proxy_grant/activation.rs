@@ -247,12 +247,30 @@ fn validate_spec(spec: &ProxyActivationSpec) -> Result<()> {
             && spec
                 .server_pin_sha256
                 .bytes()
-                .all(|byte| byte.is_ascii_hexdigit()),
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)),
         "proxy activation server pin invalid"
     );
     ensure!(
         !spec.target_allowlist.is_empty() && !spec.forwards.is_empty(),
         "proxy activation requires target allowlist and TCP forwards"
+    );
+    ensure!(
+        spec.target_allowlist.iter().all(|target| {
+            !target.is_empty() && !target.contains('*') && !target.chars().any(char::is_whitespace)
+        }),
+        "proxy activation target allowlist must contain exact non-wildcard targets"
+    );
+    ensure!(
+        spec.forwards.iter().all(|forward| {
+            !forward.target.is_empty()
+                && !forward.target.contains('*')
+                && !forward.target.chars().any(char::is_whitespace)
+                && spec
+                    .target_allowlist
+                    .iter()
+                    .any(|target| target == &forward.target)
+        }),
+        "proxy forward target is not an exact allowlisted target"
     );
     Ok(())
 }
@@ -319,6 +337,44 @@ mod tests {
             target_allowlist: Vec::new(),
             forwards: vec![],
         };
+        assert!(validate_spec(&spec).is_err());
+    }
+
+    #[test]
+    fn target_and_pin_validation_is_canonical_and_fail_closed() {
+        let mut spec = ProxyActivationSpec {
+            schema_version: 1,
+            generation: 1,
+            subject: ProxyGrantSubject {
+                tenant_id: Uuid::from_bytes([5; 16]),
+                device_id: Uuid::from_bytes([7; 16]),
+                device_key_id: Uuid::from_bytes([8; 16]),
+                node_pool_id: Uuid::from_bytes([9; 16]),
+            },
+            trust: ProxyGrantTrust {
+                key_id: "x".into(),
+                public_key: "cd".repeat(32),
+                issuer_id: Uuid::from_bytes([2; 16]),
+                environment_id: Uuid::from_bytes([3; 16]),
+            },
+            server: "192.0.2.1:443".parse().unwrap(),
+            server_name: "proxy.example".into(),
+            server_pin_sha256: "ab".repeat(32),
+            profile_digest: H2_PROFILE_DIGEST.into(),
+            target_allowlist: vec!["example.com:443".into()],
+            forwards: vec![ProxyForward {
+                local: "127.0.0.1:17771".parse().unwrap(),
+                target: "example.com:443".into(),
+            }],
+        };
+        assert!(validate_spec(&spec).is_ok());
+        spec.server_pin_sha256 = "AB".repeat(32);
+        assert!(validate_spec(&spec).is_err());
+        spec.server_pin_sha256 = "ab".repeat(32);
+        spec.target_allowlist = vec!["*.example.com:443".into()];
+        assert!(validate_spec(&spec).is_err());
+        spec.target_allowlist = vec!["example.com:443".into()];
+        spec.forwards[0].target = "example.com: 443".into();
         assert!(validate_spec(&spec).is_err());
     }
 
