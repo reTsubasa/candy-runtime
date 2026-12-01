@@ -117,6 +117,41 @@ pub fn reconcile_lease(state: &Path, generation: u64, now_unix: u64) -> Result<b
     }
     Ok(readiness.is_file())
 }
+
+/// Reconcile every locally staged proxy generation after a Runtime restart.
+/// Unknown files are ignored, while malformed lease state fails closed.
+pub fn reconcile_all_leases(state: &Path, now_unix: u64) -> Result<usize> {
+    let mut withdrawn = 0;
+    let entries = match fs::read_dir(state) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(error) => return Err(error.into()),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if !file_type.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(generation) = name.strip_prefix("generation-") else {
+            continue;
+        };
+        let Ok(generation) = generation.parse::<u64>() else {
+            continue;
+        };
+        if !reconcile_lease(state, generation, now_unix)? {
+            let lease_path = entry.path().join("lease-v1.json");
+            if lease_path.is_file() {
+                withdrawn += 1;
+            }
+        }
+    }
+    Ok(withdrawn)
+}
 pub struct PreparedProxyActivation {
     child: Child,
     readiness: PathBuf,
@@ -471,5 +506,25 @@ mod tests {
         let pid = child.id();
         child.wait().unwrap();
         assert!(!process_is_alive(pid));
+    }
+
+    #[test]
+    fn reconcile_all_leases_withdraws_expired_generations() {
+        let directory = tempfile::tempdir().unwrap();
+        let generation = directory.path().join("generation-9");
+        fs::create_dir_all(&generation).unwrap();
+        fs::write(generation.join("readiness.json"), b"ready\n").unwrap();
+        let lease = ProxyActivationLease {
+            schema_version: 1,
+            generation: 9,
+            grant_id: Uuid::from_bytes([8; 16]),
+            refresh_after_unix: 10,
+            expires_at_unix: 20,
+            state: "staged".into(),
+        };
+        atomic_private_json(&generation.join("lease-v1.json"), &lease).unwrap();
+
+        assert_eq!(reconcile_all_leases(directory.path(), 20).unwrap(), 1);
+        assert!(!generation.join("readiness.json").exists());
     }
 }

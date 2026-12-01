@@ -2070,6 +2070,11 @@ fn sync_once_with_retry(
     allow_unconditional_retry: bool,
 ) -> Result<()> {
     ensure_private_state_root(&args.state_dir)?;
+    let withdrawn_proxy_leases =
+        proxy_grant::activation::reconcile_all_leases(&args.state_dir, unix_now()?)?;
+    if withdrawn_proxy_leases != 0 {
+        eprintln!("level=info event=proxy_grant_leases_withdrawn count={withdrawn_proxy_leases}");
+    }
     let identity_dir = args
         .identity_dir
         .clone()
