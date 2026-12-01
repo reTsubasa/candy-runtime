@@ -9,6 +9,10 @@ use std::{
     os::unix::{fs::OpenOptionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     thread::{self, JoinHandle},
     time::Duration,
 };
@@ -117,6 +121,7 @@ pub struct PreparedProxyActivation {
     child: Child,
     readiness: PathBuf,
     stop: Option<JoinHandle<()>>,
+    stop_requested: Arc<AtomicBool>,
 }
 impl PreparedProxyActivation {
     pub fn prepare(
@@ -169,9 +174,14 @@ impl PreparedProxyActivation {
         let expires = report.expires_at_unix;
         let watched = readiness.clone();
         let watched_lease = lease_path.clone();
+        let stop_requested = Arc::new(AtomicBool::new(false));
+        let watchdog_stop = Arc::clone(&stop_requested);
         let stop = thread::spawn(move || {
-            while unix_now() < expires {
+            while unix_now() < expires && !watchdog_stop.load(Ordering::Acquire) {
                 thread::sleep(Duration::from_millis(100));
+            }
+            if watchdog_stop.load(Ordering::Acquire) {
+                return;
             }
             unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
             let _ = fs::remove_file(watched);
@@ -186,12 +196,14 @@ impl PreparedProxyActivation {
             child,
             readiness,
             stop: Some(stop),
+            stop_requested,
         })
     }
     pub fn readiness_path(&self) -> &Path {
         &self.readiness
     }
     pub fn stop(mut self) -> Result<()> {
+        self.stop_requested.store(true, Ordering::Release);
         unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
         let _ = self.child.wait();
         if let Some(stop) = self.stop.take() {
@@ -202,6 +214,7 @@ impl PreparedProxyActivation {
 }
 impl Drop for PreparedProxyActivation {
     fn drop(&mut self) {
+        self.stop_requested.store(true, Ordering::Release);
         unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
         let _ = self.child.wait();
         let _ = fs::remove_file(&self.readiness);
