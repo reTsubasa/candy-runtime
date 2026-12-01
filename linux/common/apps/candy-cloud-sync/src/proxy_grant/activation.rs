@@ -120,6 +120,7 @@ pub fn reconcile_lease(state: &Path, generation: u64, now_unix: u64) -> Result<b
 pub struct PreparedProxyActivation {
     child: Child,
     readiness: PathBuf,
+    lease: PathBuf,
     stop: Option<JoinHandle<()>>,
     stop_requested: Arc<AtomicBool>,
 }
@@ -195,6 +196,7 @@ impl PreparedProxyActivation {
         Ok(Self {
             child,
             readiness,
+            lease: lease_path,
             stop: Some(stop),
             stop_requested,
         })
@@ -209,6 +211,7 @@ impl PreparedProxyActivation {
         if let Some(stop) = self.stop.take() {
             let _ = stop.join();
         }
+        withdraw_lease(&self.lease, &self.readiness);
         Ok(())
     }
 }
@@ -217,7 +220,17 @@ impl Drop for PreparedProxyActivation {
         self.stop_requested.store(true, Ordering::Release);
         unsafe { libc::kill(-(self.child.id() as i32), libc::SIGTERM) };
         let _ = self.child.wait();
-        let _ = fs::remove_file(&self.readiness);
+        withdraw_lease(&self.lease, &self.readiness);
+    }
+}
+
+fn withdraw_lease(lease_path: &Path, readiness: &Path) {
+    let _ = fs::remove_file(readiness);
+    if let Ok(bytes) = fs::read(lease_path) {
+        if let Ok(mut lease) = serde_json::from_slice::<ProxyActivationLease>(&bytes) {
+            lease.state = "withdrawn".into();
+            let _ = atomic_private_json(lease_path, &lease);
+        }
     }
 }
 
