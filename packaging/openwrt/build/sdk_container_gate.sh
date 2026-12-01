@@ -10,7 +10,13 @@ no_build=${OPENWRT_SDK_CONTAINER_NO_BUILD:-0}
 download_base=${OPENWRT_DOWNLOAD_BASE:-https://downloads.openwrt.org}
 official_download_base=https://downloads.openwrt.org
 
-[ -n "$runtime_bin_dir" ] && [ -x "$runtime_bin_dir/candy-tunio" ] && [ -x "$runtime_bin_dir/candy-netd" ] && [ -x "$runtime_bin_dir/candy-sdwan-agent" ] || {
+runtime_binary_present() {
+  [ -f "$1" ] && [ -s "$1" ]
+}
+
+[ -n "$runtime_bin_dir" ] && runtime_binary_present "$runtime_bin_dir/candy-tunio" &&
+  runtime_binary_present "$runtime_bin_dir/candy-netd" &&
+  runtime_binary_present "$runtime_bin_dir/candy-sdwan-agent" || {
   printf '%s\n' "CANDY_RUNTIME_BIN_DIR must contain runtime-owned candy-tunio, candy-netd and candy-sdwan-agent" >&2
   exit 2
 }
