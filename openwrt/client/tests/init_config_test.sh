@@ -125,8 +125,10 @@ config_list_foreach() {
       "$callback" hk-1
       ;;
     hk-1:port_hopping_port)
-      "$callback" 10443
-      "$callback" 20443
+      if [ "${TEST_PRIMARY_PORT_HOPPING:-1}" -eq 1 ]; then
+        "$callback" 10443
+        "$callback" 20443
+      fi
       ;;
   esac
 }
@@ -555,10 +557,11 @@ test -f "$GEO_RUNTIME_RULESETS_DIR/cn-ip.cidr"
 
 (
   TEST_PRIMARY_CARRIER=tcp
+  TEST_PRIMARY_PORT_HOPPING=0
   TEST_PRIMARY_INTERNAL_PROFILE=tcp-h2-v1
-  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=$(printf '%064d' 0 | tr 0 a)
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66
   generate_config || fail "valid internal H2 metadata was rejected"
-  grep -Fq '"internal-profile":"tcp-h2-v1","internal-profile-digest":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"' "$RUNTIME_CONFIG" ||
+  grep -Fq '"internal-profile":"tcp-h2-v1","internal-profile-digest":"8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66"' "$RUNTIME_CONFIG" ||
     fail "valid internal H2 metadata was not emitted"
 
   TEST_PRIMARY_INTERNAL_PROFILE=unknown-profile
@@ -566,11 +569,20 @@ test -f "$GEO_RUNTIME_RULESETS_DIR/cn-ip.cidr"
   TEST_PRIMARY_INTERNAL_PROFILE=tcp-h2-v1
   TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=
   if generate_config; then fail "incomplete internal profile pair was accepted"; fi
-  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef0123456789
-  if generate_config; then fail "uppercase internal profile digest was accepted"; fi
-  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
-  if generate_config; then fail "short internal profile digest was accepted"; fi
+  TEST_PRIMARY_INTERNAL_PROFILE=
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66
+  if generate_config; then fail "digest without an internal profile was accepted"; fi
+  TEST_PRIMARY_INTERNAL_PROFILE=tcp-h2-v1
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+  if generate_config; then fail "wrong internal profile digest was accepted"; fi
+  TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66
+  TEST_PRIMARY_CARRIER=udp
+  if generate_config; then fail "internal profile with a non-TCP carrier was accepted"; fi
+  TEST_PRIMARY_CARRIER=tcp
+  TEST_PRIMARY_PORT_HOPPING=1
+  if generate_config; then fail "internal profile with port hopping was accepted"; fi
   TEST_PRIMARY_CARRIER=
+  unset TEST_PRIMARY_PORT_HOPPING
   TEST_PRIMARY_INTERNAL_PROFILE=
   TEST_PRIMARY_INTERNAL_PROFILE_DIGEST=
   generate_config || fail "legacy config could not be regenerated after metadata validation"

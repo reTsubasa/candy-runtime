@@ -120,6 +120,7 @@ CONGESTION_TEST_LOG_FILE=${CONGESTION_TEST_LOG_FILE:-/tmp/candy-congestion-test.
 TRAFFIC_LOG_CONTROL_FILE=${TRAFFIC_LOG_CONTROL_FILE:-/tmp/candy-traffic-log.enabled}
 CANDY_INIT_SELF=${CANDY_INIT_SELF:-/etc/init.d/candy}
 CANDY_BACKGROUND_INLINE=${CANDY_BACKGROUND_INLINE:-0}
+CANDY_TCP_H2_V1_DIGEST=8065837274a2d239a2c91f5d35495cf808dae2864e48f86b6a21f1cb05251d66
 
 if [ -n "${CANDY_DIRECT_COMMAND:-}" ] && [ -f /lib/functions.sh ]; then
 	. /lib/functions.sh
@@ -2472,6 +2473,10 @@ append_port_hopping_port() {
 	PORT_HOPPING_FIRST=0
 }
 
+count_port_hopping_port() {
+	CANDY_NODE_PORT_HOPPING_COUNT=$((CANDY_NODE_PORT_HOPPING_COUNT + 1))
+}
+
 is_placeholder_node_value() {
 	local value
 	value=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
@@ -2576,10 +2581,12 @@ write_node_profile() {
 	if [ -n "$internal_profile" ] || [ -n "$internal_profile_digest" ]; then
 		[ "$carrier" = tcp ] || { log_error "node=$node_name internal profile requires tcp carrier"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
 		[ "$internal_profile" = tcp-h2-v1 ] || { log_error "node=$node_name rejected unknown internal profile"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
-		case "$internal_profile_digest" in
-			*[!a-f0-9]*|'') log_error "node=$node_name rejected invalid internal profile digest"; CANDY_CONFIG_NODE_ERROR=1; return 0 ;;
-		esac
-		[ "${#internal_profile_digest}" -eq 64 ] || { log_error "node=$node_name rejected invalid internal profile digest length"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
+		[ "$internal_profile_digest" = "$CANDY_TCP_H2_V1_DIGEST" ] ||
+			{ log_error "node=$node_name rejected unsupported internal profile digest"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
+		CANDY_NODE_PORT_HOPPING_COUNT=0
+		config_list_foreach "$section" port_hopping_port count_port_hopping_port
+		[ "$CANDY_NODE_PORT_HOPPING_COUNT" -eq 0 ] ||
+			{ log_error "node=$node_name internal profile does not support port hopping"; CANDY_CONFIG_NODE_ERROR=1; return 0; }
 	fi
 	NODE_SECTION=$section
 	if ! validate_node_profile_placeholders "$node_name" "$server" "$server_name" "$key_id" "$server_pin" "$auth"; then
