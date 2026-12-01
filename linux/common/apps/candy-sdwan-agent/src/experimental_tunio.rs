@@ -806,6 +806,7 @@ impl std::fmt::Display for DesiredStateChanged {
 impl std::error::Error for DesiredStateChanged {}
 
 #[cfg(target_os = "linux")]
+#[allow(dead_code)]
 fn publish_worker_record(plan: &Plan, pid: u32, token: &str) -> Result<()> {
     publish_worker_record_until(plan, pid, token, None)
 }
