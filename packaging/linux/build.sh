@@ -38,6 +38,16 @@ sdwan_agent=${CANDY_SDWAN_AGENT_BINARY:-$repo_root/target/$target/release/candy-
 netd_binary=${CANDY_NETD_BINARY:-$repo_root/target/$target/release/candy-netd}
 enroll_binary=${CANDY_CLOUD_ENROLL_BINARY:-$repo_root/target/$target/release/candy-cloud-enroll}
 sync_binary=${CANDY_CLOUD_SYNC_BINARY:-$repo_root/target/$target/release/candy-cloud-sync}
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+	case "$CARGO_TARGET_DIR" in
+		/*) target_root=$CARGO_TARGET_DIR ;;
+		*) target_root=$repo_root/$CARGO_TARGET_DIR ;;
+	esac
+	sdwan_agent=${CANDY_SDWAN_AGENT_BINARY:-$target_root/$target/release/candy-sdwan-agent}
+	netd_binary=${CANDY_NETD_BINARY:-$target_root/$target/release/candy-netd}
+	enroll_binary=${CANDY_CLOUD_ENROLL_BINARY:-$target_root/$target/release/candy-cloud-enroll}
+	sync_binary=${CANDY_CLOUD_SYNC_BINARY:-$target_root/$target/release/candy-cloud-sync}
+fi
 edge_product=$repo_root/linux/client/apps/candy/candy
 edge_launcher=$repo_root/linux/client/apps/candy-client/candy-client
 core_manager=$repo_root/linux/server/apps/candy-server/candy-core-manager
@@ -63,7 +73,12 @@ stage=$dist_root/server/$artifact_arch
 [ -x "$netd_binary" ] || { printf '%s\n' "candy-netd binary is missing: $netd_binary" >&2; exit 1; }
 [ -x "$enroll_binary" ] || { printf '%s\n' "Cloud enrollment client is missing: $enroll_binary" >&2; exit 1; }
 [ -x "$sync_binary" ] || { printf '%s\n' "Cloud Runtime synchronizer is missing: $sync_binary" >&2; exit 1; }
-tunio_binary=${CANDY_TUNIO_BINARY:-$repo_root/linux/common/apps/candy-tunio/target/$target/release/candy-tunio}
+if [ -n "${CARGO_TARGET_DIR:-}" ]; then
+	tunio_default=$target_root/$target/release/candy-tunio
+else
+	tunio_default=$repo_root/linux/common/apps/candy-tunio/target/$target/release/candy-tunio
+fi
+tunio_binary=${CANDY_TUNIO_BINARY:-$tunio_default}
 if [ ! -x "$tunio_binary" ]; then
 	"${CARGO_BIN:-cargo}" build --manifest-path "$repo_root/linux/common/apps/candy-tunio/Cargo.toml" \
 		--release --locked --target "$target"
