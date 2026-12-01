@@ -23,3 +23,30 @@ the complete activation spec (including target scope) before a caller can use
 this seam. Until then, missing or malformed local proxy lease/spec state is
 withdrawn and never treated as ready; existing SD-WAN configuration delivery
 and activation behavior remain unchanged.
+
+## Minimum contract for the next integration
+
+The Cloud response should add one optional, atomically versioned
+`proxy_cloudgrant_v1` object to the signed runtime delivery. It must be absent
+for ordinary SD-WAN-only devices, and present only when all fields below are
+available from the same authorization snapshot:
+
+- `generation`, `tenant_id`, `device_id`, `device_key_id`, and `node_pool_id`;
+- the opaque signed `grant_envelope` plus its `grant_id`, `refresh_after_unix`,
+  and `expires_at_unix`;
+- the device signing-key reference (the private seed must never be sent by
+  Cloud) and the exact Cloud signing-key trust record;
+- TCP endpoint, canonical `server_name`, lowercase 64-character certificate
+  SHA-256 pin, and the frozen `tcp-h2-v1` profile digest;
+- a non-empty exact `target_allowlist` and explicit local `forwards`, where
+  every forward target is present in that allowlist.
+
+The Cloud database must derive endpoint, pin, tenant/node-pool scope, and
+entitlement from one transactionally current source, then include all of them
+in the delivery digest/ETag. Runtime must reject partial objects, unknown
+fields, stale generations, mismatched grant identity/scope, uppercase pins,
+wildcards, route/DNS policy references, or targets not in the signed scope.
+Prepare/commit must stage the complete object before readiness and withdraw the
+previous lease if commit, refresh, expiry, or process liveness fails. This is a
+contract proposal, not an implementation claim; Cloud and Runtime changes must
+land together with signed fixtures and OpenWrt/BWG acceptance evidence.
