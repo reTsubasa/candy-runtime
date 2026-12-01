@@ -858,7 +858,11 @@ done
 ack_sha=$(sha256sum "$candidate" | awk '{print $1}')
 [ -z "${CANDY_TEST_ACK_SHA:-}" ] || ack_sha=$CANDY_TEST_ACK_SHA
 mv "$candidate" "$active" || exit 1
-printf '{"ok":true,"generation":8,"config_sha256":"%s","mode":"node-reconcile","duration_ms":3,"error_code":null,"message":null}\n' "$ack_sha"
+if [ "${CANDY_TEST_ACK_LEGACY:-0}" = 1 ]; then
+  printf '{"ok":true,"generation":8,"mode":"node-reconcile","duration_ms":3,"error_code":null,"message":null}\n'
+else
+  printf '{"ok":true,"generation":8,"config_sha256":"%s","mode":"node-reconcile","duration_ms":3,"error_code":null,"message":null}\n' "$ack_sha"
+fi
 EOF
   chmod 0755 "$CANDY_CLIENT_BIN"
   jsonfilter() {
@@ -906,6 +910,48 @@ EOF
   test ! -e "$h2_dir/restarts" || fail "H2-to-H2 reload restarted the stream carrier"
   test "$(cat "$CANDY_GENERATION_FILE")" = 8
   grep -Fq 'runtime configuration applied in node-reconcile mode' "$LOG_FILE" || fail "H2 managed reload ACK was not honored"
+  printf '%s\n' '{"nodes":[{"name":"native-active"}]}' > "$RUNTIME_CONFIG"
+  printf '%s\n' '{"nodes":[{"name":"native-legacy"}]}' > "$h2_candidate_source"
+  printf '%s\n' 7 > "$CANDY_GENERATION_FILE"
+  rm -f "$h2_dir/restarts" "$h2_dir/fail-open" "$RUNTIME_NEXT_CONFIG"
+  CANDY_TEST_ACK_LEGACY=1 reload_runtime_locked ||
+    fail "legacy native UDP ACK without a config hash was rejected"
+  grep -Fq '"name":"native-legacy"' "$RUNTIME_CONFIG" ||
+    fail "legacy native UDP reload did not promote the candidate"
+  test ! -e "$h2_dir/restarts" || fail "legacy native UDP reload restarted the client"
+  test "$(cat "$CANDY_GENERATION_FILE")" = 8 ||
+    fail "legacy native UDP reload did not persist the ACK generation"
+  printf '%s\n' '{"nodes":[{"name":"native-hashed"}]}' > "$h2_candidate_source"
+  reload_runtime_locked || fail "native UDP reload rejected a matching ACK hash"
+  grep -Fq '"name":"native-hashed"' "$RUNTIME_CONFIG" ||
+    fail "native UDP reload with a matching ACK hash did not promote the candidate"
+  printf '%s\n' '{"nodes":[{"name":"native-malformed"}]}' > "$h2_candidate_source"
+  if CANDY_TEST_ACK_SHA=not-a-sha256 reload_runtime_locked; then
+    fail "native UDP reload accepted a malformed ACK hash"
+  fi
+  grep -Fxq runtime_reload_ack_sha_malformed "$h2_dir/fail-open" ||
+    fail "malformed native ACK hash did not enter fail-open"
+  test "$(cat "$CANDY_GENERATION_FILE")" = 8 ||
+    fail "malformed native ACK hash persisted an unverified generation"
+  printf '%s\n' '{"nodes":[{"name":"native-mismatch"}]}' > "$h2_candidate_source"
+  if CANDY_TEST_ACK_SHA=0000000000000000000000000000000000000000000000000000000000000000 reload_runtime_locked; then
+    fail "native UDP reload accepted a mismatched ACK hash"
+  fi
+  grep -Fxq runtime_reload_ack_sha_mismatch "$h2_dir/fail-open" ||
+    fail "mismatched native ACK hash did not enter fail-open"
+  test "$(cat "$CANDY_GENERATION_FILE")" = 8 ||
+    fail "mismatched native ACK hash persisted an unverified generation"
+  printf '%s\n' '{"nodes":[{"name":"h2-active-again","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$RUNTIME_CONFIG"
+  printf '%s\n' '{"nodes":[{"name":"h2-omitted","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$h2_candidate_source"
+  printf '%s\n' 8 > "$CANDY_GENERATION_FILE"
+  rm -f "$h2_dir/fail-open" "$RUNTIME_NEXT_CONFIG"
+  if CANDY_TEST_ACK_LEGACY=1 reload_runtime_locked; then
+    fail "H2 reload accepted an ACK without a candidate hash"
+  fi
+  grep -Fxq runtime_reload_ack_sha_missing "$h2_dir/fail-open" ||
+    fail "H2 ACK without a hash did not enter fail-open"
+  test "$(cat "$CANDY_GENERATION_FILE")" = 8 ||
+    fail "H2 ACK without a hash persisted an unverified generation"
   printf '%s\n' '{"nodes":[{"name":"h2-rejected","carrier":"tcp","internal-profile":"tcp-h2-v1"}]}' > "$h2_candidate_source"
   if CANDY_TEST_ACK_SHA=0000000000000000000000000000000000000000000000000000000000000000 reload_runtime_locked; then
     fail "H2 reload accepted an ACK with the wrong candidate hash"
