@@ -187,7 +187,7 @@ SHELL ["/bin/sh", "-eu", "-c"]
 RUN install_deps() { \
       apt-get -o Acquire::Retries=5 update && \
       DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 install -y --fix-missing --no-install-recommends \
-        ca-certificates build-essential curl file gawk git libncurses-dev \
+        ca-certificates build-essential curl fakeroot file gawk git libncurses-dev \
         python3 python3-distutils rsync unzip wget zstd; \
     }; \
     set_sources() { \
