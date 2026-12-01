@@ -178,20 +178,19 @@ impl PreparedProxyActivation {
         let stop_requested = Arc::new(AtomicBool::new(false));
         let watchdog_stop = Arc::clone(&stop_requested);
         let stop = thread::spawn(move || {
-            while unix_now() < expires && !watchdog_stop.load(Ordering::Acquire) {
+            while unix_now() < expires
+                && !watchdog_stop.load(Ordering::Acquire)
+                && process_is_alive(pid)
+            {
                 thread::sleep(Duration::from_millis(100));
             }
             if watchdog_stop.load(Ordering::Acquire) {
                 return;
             }
-            unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
-            let _ = fs::remove_file(watched);
-            if let Ok(bytes) = fs::read(&watched_lease) {
-                if let Ok(mut lease) = serde_json::from_slice::<ProxyActivationLease>(&bytes) {
-                    lease.state = "withdrawn".into();
-                    let _ = atomic_private_json(&watched_lease, &lease);
-                }
+            if process_is_alive(pid) {
+                unsafe { libc::kill(-(pid as i32), libc::SIGTERM) };
             }
+            withdraw_lease(&watched_lease, &watched);
         });
         Ok(Self {
             child,
@@ -335,6 +334,13 @@ fn unix_now() -> u64 {
         .map_or(0, |value| value.as_secs())
 }
 
+fn process_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe { libc::kill(pid as i32, 0) == 0 }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -441,5 +447,13 @@ mod tests {
 
         assert!(reconcile_lease(directory.path(), 8, 1).is_err());
         assert!(!generation.join("readiness.json").exists());
+    }
+
+    #[test]
+    fn watchdog_liveness_probe_detects_an_exited_process() {
+        let mut child = Command::new("sh").args(["-c", "exit 0"]).spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!process_is_alive(pid));
     }
 }
