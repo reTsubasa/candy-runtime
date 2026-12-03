@@ -406,6 +406,38 @@ safe_archive() {
 	'
 }
 
+core_bundle_unpacked_kib() {
+	tar -tvzf "$1" 2>/dev/null | awk '
+		{ total += $3 }
+		END { if (total > 0) printf "%d", (total + 1023) / 1024 }
+	'
+}
+
+core_free_kib() {
+	case "${CANDY_CORE_FREE_KIB:-}" in
+		''|*[!0-9]*) ;;
+		*) printf '%s' "$CANDY_CORE_FREE_KIB"; return 0 ;;
+	esac
+	df -Pk "$CORE_ROOT" 2>/dev/null | awk 'NR == 2 { print $4 }'
+}
+
+# Extraction needs the full uncompressed bundle on the same filesystem as the
+# Core root, so a failed install must report the shortfall before tar writes
+# anything. The environment override is an explicit test seam.
+ensure_core_space() {
+	local archive="$1" unpacked available required
+	CORE_SPACE_DETAIL=
+	unpacked=$(core_bundle_unpacked_kib "$archive")
+	case "$unpacked" in ''|*[!0-9]*) return 0 ;; esac
+	required=$((unpacked + 2048))
+	available=$(core_free_kib)
+	case "$available" in ''|*[!0-9]*) return 0 ;; esac
+	if [ "$available" -lt "$required" ]; then
+		CORE_SPACE_DETAIL="Core bundle needs ${required} KiB but only ${available} KiB is free on ${CORE_ROOT}; remove an unused Core or free space"
+		return 1
+	fi
+}
+
 inspect_local_bundle() {
 	local source="$1" probe size version
 	case "$source" in /*) ;; *) validation_error upload upload_path_invalid "Uploaded Core path is invalid" || return 1 ;; esac
@@ -423,6 +455,10 @@ inspect_local_bundle() {
 	UPLOAD_INSPECTION_DIR=$probe
 	rm -rf "$probe"
 	mkdir -m 0700 "$probe" || validation_error archive staging_failed "Cannot create Core inspection directory" || return 1
+	if ! ensure_core_space "$LOCAL_UPLOAD_COPY"; then
+		rm -rf "$probe"
+		validation_error install space_insufficient "$CORE_SPACE_DETAIL" || return 1
+	fi
 	if ! tar -oxzf "$LOCAL_UPLOAD_COPY" -C "$probe"; then
 		rm -rf "$probe"
 		validation_error archive extraction_failed "Core bundle extraction failed" || return 1
@@ -476,6 +512,9 @@ install_core() {
 	}
 	safe_archive "$archive" || {
 		fail_stage archive archive_unsafe "Core bundle contains unsafe paths, entries, or file types"
+	}
+	ensure_core_space "$archive" || {
+		fail_stage install space_insufficient "$CORE_SPACE_DETAIL"
 	}
 	# BusyBox tar -o prevents build-runner UID/GID metadata from becoming the
 	# ownership policy for files installed by this root-only manager.
@@ -650,6 +689,7 @@ activate_core() {
 		restart_if_running "$was_running" || true
 		fail "Core health check failed; previous Core restored"
 	fi
+	prune_unreferenced_cores || true
 	log_event info core_activated activate activated "Activated Core $version"
 	printf '%s\n' "activated Core $version"
 }
@@ -673,8 +713,31 @@ rollback_core() {
 		restart_if_running "$was_running" || true
 		fail "rollback health check failed; original Core restored"
 	fi
+	prune_unreferenced_cores || true
 	log_event warn core_rollback rollback rolled_back "Rolled back from ${current:-none} to $previous"
 	printf '%s\n' "rolled back to Core $previous"
+}
+
+prune_unreferenced_cores() {
+	local current previous directory version removed=0
+	current=$(link_version "$CURRENT_LINK")
+	# Never prune from an uninitialized root: without an active Core every
+	# installed bundle is potentially the only recoverable copy.
+	[ -n "$current" ] || return 0
+	previous=$(link_version "$PREVIOUS_LINK")
+	for directory in "$CORE_ROOT"/*; do
+		[ -d "$directory" ] && [ ! -L "$directory" ] || continue
+		version=$(basename "$directory")
+		valid_version "$version" || continue
+		[ "$version" != "$current" ] || continue
+		[ "$version" != "$previous" ] || continue
+		rm -rf "$directory" || continue
+		[ ! -e "$directory" ] || continue
+		removed=$((removed + 1))
+		log_event info core_pruned prune pruned "Removed unreferenced Core $version"
+	done
+	[ "$removed" -eq 0 ] || printf '%s\n' "pruned $removed unreferenced Core bundle(s)"
+	return 0
 }
 
 remove_core() {
@@ -755,6 +818,7 @@ case "$command" in
 	install-local) [ "$#" -eq 2 ] || fail "usage: $0 install-local FILE"; acquire_lock || fail "another Core operation is running"; OPERATION_ACTION=install-local; write_operation running "validating uploaded Core bundle" upload; install_local_core "$2"; write_operation completed "Core $OPERATION_VERSION was installed" install ;;
 	activate) [ "$#" -eq 2 ] || fail "usage: $0 activate VERSION"; acquire_lock || fail "another Core operation is running"; OPERATION_ACTION=activate; OPERATION_VERSION=$2; write_operation running "validating and activating Core"; activate_core "$2"; write_operation completed "Core $2 is active" ;;
 	rollback) [ "$#" -eq 1 ] || fail "usage: $0 rollback"; acquire_lock || fail "another Core operation is running"; OPERATION_ACTION=rollback; OPERATION_VERSION=$(link_version "$PREVIOUS_LINK"); write_operation running "activating the previous Core"; rollback_core; write_operation completed "Core $OPERATION_VERSION is active" ;;
+	prune) [ "$#" -eq 1 ] || fail "usage: $0 prune"; acquire_lock || fail "another Core operation is running"; OPERATION_ACTION=prune; write_operation running "removing unreferenced Core bundles"; prune_unreferenced_cores; write_operation completed "Unreferenced Core bundles were removed" prune ;;
 	remove) [ "$#" -eq 2 ] || fail "usage: $0 remove VERSION"; acquire_lock || fail "another Core operation is running"; OPERATION_ACTION=remove; OPERATION_VERSION=$2; write_operation running "removing Core"; remove_core "$2"; write_operation completed "Core $2 was removed" ;;
 	*) fail "unknown Core manager command" ;;
 esac

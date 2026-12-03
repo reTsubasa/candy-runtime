@@ -202,6 +202,18 @@ printf '%s\n' 99999999 > "$CANDY_CORE_LOCK_DIR/pid"
 
 make_bundle 0.4.1 1 "$tmp/core-0.4.1.tar.gz"
 sha_041=$(sha256sum "$tmp/core-0.4.1.tar.gz" | awk '{ print $1 }')
+
+# A constrained OpenWrt overlay must report the shortfall before extraction
+# instead of failing later with a generic install error.
+if CANDY_CORE_FREE_KIB=1024 "$manager" install 0.5.9 "file://$tmp/core-0.4.1.tar.gz" "$sha_041" >"$tmp/no-space.out" 2>&1; then
+	echo "Core bundle was accepted with insufficient free space" >&2
+	exit 1
+fi
+grep -F '"error_code":"space_insufficient"' "$CANDY_CORE_OPERATION_FILE" >/dev/null
+grep -F 'KiB' "$tmp/no-space.out" >/dev/null
+[ ! -e "$cores/0.5.9" ]
+[ -z "$(find "$cores" -maxdepth 1 -name '.install-0.5.9-*' -print -quit)" ]
+
 ln -s "$tmp/missing-core-directory" "$cores/0.4.8"
 if "$manager" install 0.4.8 "file://$tmp/core-0.4.1.tar.gz" "$sha_041" >/dev/null 2>&1; then
 	echo "dangling symbolic-link Core destination was accepted" >&2
@@ -341,6 +353,16 @@ sha_042=$(sha256sum "$tmp/core-0.4.2.tar.gz" | awk '{ print $1 }')
 [ "$(readlink "$cores/current")" = 0.4.2 ]
 [ "$(readlink "$cores/previous")" = 0.4.1 ]
 "$manager" rollback >/dev/null
+[ "$(readlink "$cores/current")" = 0.4.1 ]
+[ "$(readlink "$cores/previous")" = 0.4.2 ]
+
+# Only current and previous are rollback-relevant; an older bundle left by a
+# manual install must not consume the small overlay indefinitely.
+mkdir -p "$cores/0.3.99"
+printf '%s\n' stale >"$cores/0.3.99/marker"
+"$manager" prune >"$tmp/prune.out"
+grep -F 'pruned 1 unreferenced Core bundle' "$tmp/prune.out" >/dev/null
+[ ! -e "$cores/0.3.99" ]
 [ "$(readlink "$cores/current")" = 0.4.1 ]
 [ "$(readlink "$cores/previous")" = 0.4.2 ]
 
