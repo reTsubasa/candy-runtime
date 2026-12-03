@@ -220,7 +220,19 @@ RUN install_deps() { \
 EOF
 fi
 
-docker run --rm --platform linux/amd64 \
+# Git Bash rewrites container-absolute arguments such as -w /workspace and
+# then Docker rejects them as host paths. Convert the bind sources to native
+# Windows paths and disable the rewrite for this invocation; on Linux neither
+# helper changes the command.
+docker_host_path() {
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -m "$1"
+  else
+    printf '%s\n' "$1"
+  fi
+}
+
+MSYS_NO_PATHCONV=1 docker run --rm --platform linux/amd64 \
   -e OPENWRT_SDK=/openwrt-sdk \
   -e OPENWRT_PACKAGE_EXT="$package_ext" \
   -e OPENWRT_TARGET_ARCH="$target_arch" \
@@ -229,10 +241,10 @@ docker run --rm --platform linux/amd64 \
   -e OPENWRT_SDK_URL="$sdk_url" \
   -e OPENWRT_PROFILE="$profile" \
   -e FORCE="${FORCE:-0}" \
-  -v "$repo_root:/workspace" \
-  -v "$runtime_bin_dir:/runtime-bin:ro" \
-  -v "$sdk_root:/openwrt-sdk" \
-  -v "$dist_dir:/dist" \
+  -v "$(docker_host_path "$repo_root"):/workspace" \
+  -v "$(docker_host_path "$runtime_bin_dir"):/runtime-bin:ro" \
+  -v "$(docker_host_path "$sdk_root"):/openwrt-sdk" \
+  -v "$(docker_host_path "$dist_dir"):/dist" \
   -w /workspace \
   "$run_image" \
   sh -eu -c '
